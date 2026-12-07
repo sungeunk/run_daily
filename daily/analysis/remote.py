@@ -30,16 +30,17 @@ RUN_META_COLUMNS = ("machine", "purpose", "ov_version", "host_info",
                     "host_memory_size_gb", "host_memory_speed_mhz",
                     "gpu_info", "gpu_driver_version",
                     "gpu_dedicated_memory_mb", "gpu_shared_memory_mb", "model_cache")
-RELEASE_PURPOSE = "release 2026.4.1 sungeunk"
+RELEASE_PURPOSE = "release 2026.5 sungeunk"
 RELEASE_RUN_IDS: dict[str, str] = {
-    "ARLH-01": "30279de834dff769b37d",
-    "BMG-02": "1b61ca5c7852f6f214fb",
-    "LNL-03": "628790e78ba912a57cf4",
-    "LNL-04": "8858d0ce98af522cb516",
-    "MTL-01": "33e9b494774c17a7e3e4",
-    "PTLH-01": "8457ade1a27346425a2d",
-    "PTLH-02": "b51d0c2354d5cc702acb",
-    "RAPTOR-ELLY": "de945770b25dbb7c43ab",
+    "ARLH-01": "71edd23b11715d4c8e60",
+    "BMG-02": "021fc0783063918b118f",
+    "LNL-03": "a199306d1c4a02d29ad2",
+    "LNL-04": "203d9db8aa2526961066",
+    "MTL-01": "78e2c61deb702663374a",
+    "PTLH-01": "cce190f6aba17445b2bd",
+    "PTLH-02": "b20c82e2116f38de1428",
+    "RAPTOR-ELLY": "57050609ab211c9b4c32",
+    "dg2alderlake": "841309fec8d8207b8dfe",
 }
 
 

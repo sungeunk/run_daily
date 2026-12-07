@@ -264,33 +264,36 @@ during report generation. The additional `--release-purpose-like` filter may
 reject a pinned run but never chooses a replacement. Missing pins, unavailable
 data, partial runs, or excluded runs do not fall back to another release.
 
-The pins below were selected once on 2026-10-07 through the read-only
-`daily_results` MCP API, matching purpose `release 2026.4.1 sungeunk`.
-All candidates use OpenVINO `2026.4.1-22982-e213a147257-releases/2026/4`.
-There were four runs per machine; every selected run has the maximum available
+The pins below were selected on 2026-12-07 through the read-only
+`daily_results` MCP API, matching purpose `release 2026.5 sungeunk`.
+All candidates use OpenVINO `2026.5.0-23836-f36b4c17f38-releases/2026/5`.
+There were two runs per machine; every selected run has the maximum available
 valid performance coverage for its machine.
 
 Selection used the lowest geometric mean of normalized measurements on series
-shared by all four runs: `value / best_value` for latency (`ms`, `s`) and
+shared by both runs: `value / best_value` for latency (`ms`, `s`) and
 `best_value / value` for throughput (`FPS`). Series match by model, precision,
 input/output tokens, execution mode, and unit. Nonpositive/nonfinite values
 were excluded. The `1st-infer` and `2nd-infer` diagnostics were excluded from
 ranking to avoid counting the same token work twice, but remain available for
-comparison. Scores are observed performance rankings, not statistical claims;
-small differences, especially on MTL-01, may be measurement noise.
+comparison. LNL-04 is an exception: its faster run failed a test and had only 77
+valid series, so the successful run with 81 valid series is pinned. PTLH-01's
+runs varied substantially, so its faster run is provisional pending a rerun.
+Scores are observed performance rankings, not statistical claims; small
+differences may be measurement noise.
 
 | Machine | Pinned run ID | Run timestamp | Shared ranking series | Score (lower is better) |
 | --- | --- | --- | ---: | ---: |
-| ARLH-01 | `30279de834dff769b37d` | 2026-10-05 21:34 | 77 | 1.012081 |
-| BMG-02 | `1b61ca5c7852f6f214fb` | 2026-10-05 10:36 | 73 | 1.003369 |
-| LNL-03 | `628790e78ba912a57cf4` | 2026-10-05 21:39 | 81 | 1.007556 |
-| LNL-04 | `8858d0ce98af522cb516` | 2026-10-05 10:24 | 81 | 1.007174 |
-| MTL-01 | `33e9b494774c17a7e3e4` | 2026-10-05 11:51 | 73 | 1.016423 |
-| PTLH-01 | `8457ade1a27346425a2d` | 2026-10-05 10:32 | 85 | 1.004132 |
-| PTLH-02 | `b51d0c2354d5cc702acb` | 2026-10-05 10:33 | 77 | 1.009268 |
-| RAPTOR-ELLY | `de945770b25dbb7c43ab` | 2026-10-05 21:03 | 81 | 1.004151 |
+| ARLH-01 | `71edd23b11715d4c8e60` | 2026-12-04 07:16 | 81 | 1.006264 |
+| BMG-02 | `021fc0783063918b118f` | 2026-12-04 07:43 | 73 | 1.002683 |
+| LNL-03 | `a199306d1c4a02d29ad2` | 2026-12-04 07:35 | 81 | 1.003099 |
+| LNL-04 | `203d9db8aa2526961066` | 2026-12-04 07:56 | 77 | 1.024186 |
+| MTL-01 | `78e2c61deb702663374a` | 2026-12-04 08:52 | 73 | 1.004608 |
+| PTLH-01 | `cce190f6aba17445b2bd` | 2026-12-04 07:24 | 85 | 1.002182 |
+| PTLH-02 | `b20c82e2116f38de1428` | 2026-12-04 07:26 | 85 | 1.002370 |
+| RAPTOR-ELLY | `57050609ab211c9b4c32` | 2026-12-04 07:32 | 85 | 1.002028 |
+| dg2alderlake | `841309fec8d8207b8dfe` | 2026-12-04 07:33 | 81 | 1.000632 |
 
-`dg2alderlake` has no matching release run and intentionally has no pin.
 New daily series absent from a pinned release retain `n/a` comparisons.
 To adopt another release, query and review its candidates once, then explicitly
 update both `RELEASE_PURPOSE` and `RELEASE_RUN_IDS` and this selection record.

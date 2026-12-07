@@ -155,7 +155,7 @@ def test_incomplete_lookup_discards_partial_results(
         assert values == {}
 
 
-@pytest.mark.parametrize("machine", ["ARLH-01", "BMG-02"])
+@pytest.mark.parametrize("machine", ["ARLH-01", "BMG-02", "dg2alderlake"])
 @pytest.mark.parametrize("missing", [None, "run", "perf", "excluded", "partial", "purpose", "filter"])
 def test_release_uses_only_pinned_run(
     perf_db: duckdb.DuckDBPyConnection, machine: str, missing: str | None,
@@ -166,8 +166,8 @@ def test_release_uses_only_pinned_run(
         "ov_version VARCHAR, purpose VARCHAR, is_partial BOOLEAN, excluded BOOLEAN)"
     )
     perf_db.execute(
-        "INSERT INTO runs_with_flags VALUES (?, ?, '2026-10-05', '2026.4.1', ?, false, false), "
-        "('newer', ?, '2026-10-07', '2026.4.1', ?, false, false)",
+        "INSERT INTO runs_with_flags VALUES (?, ?, '2026-12-04', '2026.5.0', ?, false, false), "
+        "('newer', ?, '2026-12-05', '2026.5.0', ?, false, false)",
         [run_id, machine, RELEASE_PURPOSE, machine, RELEASE_PURPOSE],
     )
     perf_db.execute(
