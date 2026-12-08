@@ -15,7 +15,7 @@ Tabs
                   "current" stops meaning "newest run".
 2. Excel Paste  — wide matrix for a fixed display profile, selected runs
                   become columns.
-3. Compare      — run-to-run direct comparison at the series level.
+3. Benchmark Trends — per-series history with an explicitly selected build baseline.
 4. Exclusions   — manually hide a specific machine+run from every
                   cohort-based view, e.g. a run that measured too few models
                   and would otherwise shrink the common-series comparison for
@@ -35,6 +35,7 @@ from pathlib import Path
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+from plotly.colors import qualitative
 from plotly.subplots import make_subplots
 
 # Make `data.read` importable when launched via `streamlit run`.
@@ -121,6 +122,12 @@ def cached_machines(version: CacheVersion) -> list[str]:
 @st.cache_data(show_spinner=False, max_entries=CACHE_MAX_ENTRIES)
 def cached_runs(machine: str, version: CacheVersion) -> pd.DataFrame:
     return q.list_runs(DB, machine)
+
+
+@st.cache_data(show_spinner=False, max_entries=CACHE_MAX_ENTRIES)
+def cached_benchmark_perf(run_ids: tuple[str, ...],
+                          version: CacheVersion) -> pd.DataFrame:
+    return q.perf_for_runs(DB, run_ids)
 
 
 @st.cache_data(show_spinner=False, max_entries=CACHE_MAX_ENTRIES)
@@ -308,6 +315,93 @@ def _newest_first(frame: pd.DataFrame) -> pd.DataFrame:
     if "stamp" in frame.columns:
         return frame.sort_values("stamp", ascending=False)
     return frame.iloc[::-1]
+
+
+_BENCHMARK_KEYS = ["machine", "model", "precision", "in_token", "out_token",
+                   "exec_mode", "unit"]
+
+
+def _benchmark_comparison(perf: pd.DataFrame,
+                          baseline_runs: tuple[str, ...]) -> pd.DataFrame:
+    if perf.empty:
+        return perf.copy()
+    values = perf[perf["value"].gt(0)].groupby(
+        ["run_id", *_BENCHMARK_KEYS], dropna=False, as_index=False,
+    )["value"].mean()
+    metadata = perf.drop_duplicates("run_id").drop(
+        columns=[*_BENCHMARK_KEYS, "value"], errors="ignore",
+    )
+    values = values.merge(metadata, on="run_id", validate="many_to_one")
+    baseline = values[values["run_id"].isin(baseline_runs)][
+        [*_BENCHMARK_KEYS, "value", "run_id"]
+    ].rename(columns={"value": "baseline_value", "run_id": "baseline_run"})
+    result = values.merge(baseline, on=_BENCHMARK_KEYS, how="left",
+                          validate="many_to_one")
+    result["change_pct"] = (result["value"] / result["baseline_value"] - 1) * 100
+    higher_is_better = result["unit"].fillna("").str.upper().isin(
+        ["FPS", "TPS", "TOKENS/S", "TOKEN/S", "TOK/S", "IT/S"],
+    ) | result["exec_mode"].eq("tps")
+    result["improvement_pct"] = result["change_pct"].where(
+        higher_is_better, -result["change_pct"],
+    )
+    return result
+
+
+def _benchmark_figure(frame: pd.DataFrame, *, relative: bool,
+                       y_scale: float | str) -> go.Figure:
+    figure = go.Figure()
+    group_keys = [key for key in _BENCHMARK_KEYS if key != "unit"]
+    multiple_configs = len(frame[["precision", "in_token", "out_token", "exec_mode"]].drop_duplicates()) > 1
+    for trace_index, (identity, series) in enumerate(
+        frame.groupby(group_keys, dropna=False, sort=True),
+    ):
+        series = series.sort_values("ts")
+        machine, model, precision, in_token, out_token, exec_mode = identity
+        subject = machine if frame["model"].nunique() == 1 else model
+        if frame["model"].nunique() > 1 and frame["machine"].nunique() > 1:
+            subject = f"{machine} · {model}"
+        name = (f"{subject} · {precision} · {in_token}/{out_token} · {exec_mode}"
+                if multiple_configs else subject)
+        color = qualitative.Safe[trace_index % len(qualitative.Safe)]
+        legend_group = str(identity)
+        values = series["improvement_pct"] if relative else series["value"]
+        figure.add_trace(go.Scatter(
+            x=series["ts"], y=values, mode="lines+markers", name=name,
+            connectgaps=False, legendgroup=legend_group, line=dict(color=color),
+            text=[f"{machine} · {model} · {precision} · {in_token}/{out_token} · {exec_mode}"] * len(series),
+            customdata=series[["ov_version", "run_id", "value", "baseline_value",
+                               "improvement_pct", "baseline_run"]].fillna("n/a").values,
+            hovertemplate=("%{x}<br>%{text}<br>Build: %{customdata[0]}"
+                           "<br>Run: %{customdata[1]}<br>Value: %{customdata[2]}"
+                           "<br>Baseline: %{customdata[3]}"
+                           "<br>Improvement: %{customdata[4]}%"
+                           "<br>Baseline run: %{customdata[5]}<extra></extra>"),
+        ))
+        baseline = series["baseline_value"].dropna()
+        if not relative and not baseline.empty:
+            figure.add_trace(go.Scatter(
+                x=[series["ts"].min(), series["ts"].max()],
+                y=[baseline.iloc[0], baseline.iloc[0]],
+                mode="lines", name=f"Baseline · {name}",
+                legendgroup=legend_group, showlegend=False,
+                line=dict(dash="dash", width=1, color=color),
+            ))
+    if relative:
+        figure.add_hline(y=0, line_dash="dash", line_color="#777777")
+        bounds = None
+    else:
+        bounds = _stable_y_range(pd.concat(
+            [frame["value"], frame["baseline_value"]], ignore_index=True,
+        ), y_scale)
+    if bounds is not None:
+        figure.update_yaxes(range=bounds)
+    unit = str(frame["unit"].iloc[0])
+    figure.update_layout(
+        height=420, margin=dict(t=16, b=24, l=12, r=12),
+        yaxis_title="Improvement (%)" if relative else unit,
+        xaxis_title="Run date", legend=dict(orientation="h", font_size=10),
+    )
+    return figure
 
 
 # ---------------------------------------------------------------------------
@@ -988,6 +1082,176 @@ def _tab_excel(cfg: dict) -> None:
             st.dataframe(extras, width="stretch", hide_index=True)
 
 
+def _tab_benchmark_trends(cfg: dict) -> None:
+    st.subheader("Benchmark Trends")
+    mode = st.radio("Scope", ["Model across machines", "Models on one machine"],
+                    horizontal=True, key="benchmark_mode")
+    available_machines = cached_machines(cfg["v"])
+    if mode == "Model across machines":
+        machines = st.multiselect(
+            "Machines", available_machines, default=list(_machines_in_scope(cfg)),
+            key="benchmark_machines",
+        )
+    else:
+        machines = [st.selectbox("Machine", available_machines,
+                                 key="benchmark_machine")]
+    if not machines:
+        st.info("No machines selected.")
+        return
+
+    controls = st.columns(2)
+    history_n = controls[0].number_input(
+        "Recent runs per machine", min_value=3, max_value=200, value=20,
+        step=1, key="benchmark_history",
+    )
+    purpose = controls[1].text_input("Purpose", value="daily",
+                                    key="benchmark_purpose").strip()
+    history = pd.concat([
+        cached_cohort(machine, int(history_n), (purpose,) if purpose else (),
+                      0, cfg["v"])
+        for machine in machines
+    ], ignore_index=True)
+    if history.empty:
+        st.info("No benchmark runs match this scope.")
+        return
+
+    catalog = pd.concat([cached_runs(machine, cfg["v"]) for machine in machines],
+                         ignore_index=True).sort_values("ts", ascending=False)
+    exclusions = cached_exclusions(cfg["v"])
+    if not exclusions.empty:
+        catalog = catalog[~catalog["run_id"].isin(exclusions["run_id"])]
+    catalog = catalog.copy()
+    catalog["build"] = catalog["ov_version"].fillna("").astype(str)
+    catalog["build"] += " | build " + catalog["ov_build"].fillna("unknown").astype(str)
+    catalog = catalog[catalog["ov_version"].fillna("").ne("")]
+    if catalog.empty:
+        st.info("No versioned builds are available for a baseline.")
+        return
+    build = st.selectbox("Baseline build", catalog["build"].drop_duplicates().tolist(),
+                         key="benchmark_baseline_build")
+    candidates = catalog[catalog["build"].eq(build)]
+    baseline_ids = []
+    missing_machines = []
+    with st.expander("Baseline runs"):
+        for machine in machines:
+            runs = candidates[candidates["machine"].eq(machine)]
+            if runs.empty:
+                missing_machines.append(machine)
+                continue
+            labels = {
+                row.run_id: f"{row.stamp} · {row.purpose or ''} · {row.run_id}"
+                for row in runs.itertuples()
+            }
+            baseline_ids.append(st.selectbox(
+                machine, runs["run_id"].tolist(), format_func=labels.get,
+                key=f"benchmark_baseline_{machine}_{build}",
+            ))
+    if missing_machines:
+        st.warning("No baseline run for: " + ", ".join(missing_machines))
+
+    run_ids = tuple(sorted(set(history["run_id"]) | set(baseline_ids)))
+    perf = cached_benchmark_perf(run_ids, cfg["v"])
+    if perf.empty:
+        st.info("No benchmark values in the selected runs.")
+        return
+    metadata = catalog.drop_duplicates("run_id")[["run_id", "machine", "stamp", "build"]]
+    metadata = pd.concat([metadata, history.assign(build=history["ov_version"])[
+        ["run_id", "machine", "stamp", "build"]]], ignore_index=True).drop_duplicates("run_id")
+    perf = perf.merge(metadata, on="run_id", validate="many_to_one")
+    history_ids = set(history["run_id"])
+    models = sorted(perf.loc[perf["run_id"].isin(history_ids), "model"].unique())
+    if not models:
+        st.info("No models measured in the selected history.")
+        return
+    llm_models = sorted(perf.loc[
+        perf["run_id"].isin(history_ids) & perf["exec_mode"].eq("2nd"), "model",
+    ].unique())
+    if mode == "Model across machines":
+        default_model = llm_models[0] if llm_models else models[0]
+        selected_models = [st.selectbox("Model", models,
+                                        index=models.index(default_model),
+                                        key="benchmark_model")]
+    else:
+        selected_models = st.multiselect("Models", models,
+                                         default=(llm_models or models)[:3],
+                                         key="benchmark_models")
+    perf = perf[perf["model"].isin(selected_models)].copy()
+    if perf.empty:
+        st.info("No models selected.")
+        return
+    scenario_keys = ["precision", "in_token", "out_token"]
+    scenario_coverage = perf[perf["run_id"].isin(history_ids)].groupby(
+        scenario_keys,
+    )["model"].nunique().sort_values(ascending=False, kind="stable")
+    scenarios = sorted(perf[scenario_keys].drop_duplicates().itertuples(index=False, name=None))
+    default_scenarios = []
+    uncovered_models = set(selected_models)
+    scenario_values = perf[scenario_keys].apply(tuple, axis=1)
+    for scenario in scenario_coverage.index:
+        covered_models = set(perf.loc[scenario_values.isin([scenario]), "model"])
+        if covered_models & uncovered_models:
+            default_scenarios.append(scenario)
+            uncovered_models -= covered_models
+        if not uncovered_models:
+            break
+    scope_key = f"{mode}_{tuple(machines)}_{tuple(selected_models)}"
+    selected_scenarios = st.multiselect(
+        "Precision / input tokens / output tokens", scenarios, default=default_scenarios,
+        format_func=lambda value: f"{value[0]} / {value[1]} / {value[2]}",
+        key=f"benchmark_scenarios_{scope_key}",
+    )
+    perf = perf[perf[scenario_keys].apply(tuple, axis=1).isin(selected_scenarios)]
+    if perf.empty:
+        st.info("No benchmark configurations selected.")
+        return
+    compared = _benchmark_comparison(perf, tuple(baseline_ids))
+    compared = compared[compared["run_id"].isin(history_ids)].copy()
+    compared["metric"] = compared["exec_mode"].where(
+        ~compared["unit"].fillna("").str.upper().isin(["FPS", "TPS", "TOKENS/S", "TOKEN/S", "TOK/S", "IT/S"])
+        & ~compared["exec_mode"].eq("tps"), "throughput",
+    )
+    metric_options = [metric for metric in q.GEOMEAN_METRICS
+                      if metric in set(compared["metric"])]
+    metric_options += sorted(set(compared["metric"]) - set(metric_options))
+    selected_metrics = st.multiselect("Metrics", metric_options,
+                                      default=metric_options,
+                                      key=f"benchmark_metrics_{scope_key}_{tuple(selected_scenarios)}")
+    compared = compared[compared["metric"].isin(selected_metrics)]
+    if compared.empty:
+        st.info("No benchmark values match the selected filters.")
+        return
+    view = st.radio("Values", ["Absolute", "Improvement (%)"],
+                    horizontal=True, key="benchmark_values")
+    missing = int(compared["baseline_value"].isna().sum())
+    if missing:
+        st.warning(f"{missing} measurements have no matching baseline series.")
+    for machine, machine_values in compared.groupby("machine", sort=False):
+        st.markdown(f"#### {machine}")
+        panels = list(machine_values.groupby(["metric", "unit"], sort=False))
+        for panel_index in range(0, len(panels), 2):
+            columns = st.columns(2)
+            for column, ((metric, unit), panel) in zip(columns, panels[panel_index:panel_index + 2]):
+                with column:
+                    st.markdown(f"##### {_METRIC_LABEL.get(metric, metric)} [{unit}]")
+                    st.plotly_chart(
+                        _benchmark_figure(panel, relative=view == "Improvement (%)",
+                                           y_scale=cfg["y_scale"]),
+                        width="stretch", key=f"benchmark_chart_{machine}_{metric}_{unit}",
+                    )
+    detail_columns = ["machine", "model", "precision", "in_token", "out_token",
+                      "exec_mode", "unit", "ts", "ov_version", "build", "run_id",
+                      "value", "baseline_value", "change_pct", "improvement_pct",
+                      "baseline_run"]
+    details = compared.sort_values(["machine", "model", "ts"], ascending=[True, True, False])[
+        detail_columns
+    ]
+    with st.expander("Benchmark values", expanded=False):
+        st.dataframe(details, width="stretch", hide_index=True)
+        st.download_button("Download CSV", details.to_csv(index=False),
+                           file_name="benchmark-trends.csv", mime="text/csv",
+                           icon=":material/download:", key="benchmark_csv")
+
+
 def _tab_exclusions(cfg: dict) -> None:
     """Manually hide a specific machine+run from every cohort-based view.
 
@@ -1346,13 +1610,13 @@ def main() -> None:
         _deep_link_detail(cfg, str(requested_run))
         st.divider()
 
-    tabs = st.tabs(["Dashboard", "Excel", "Compare", "Exclusions"])
+    tabs = st.tabs(["Dashboard", "Excel", "Benchmark Trends", "Exclusions"])
     with tabs[0]:
         _tab_dashboard(cfg)
     with tabs[1]:
         _tab_excel(cfg)
     with tabs[2]:
-        _tab_compare(cfg)
+        _tab_benchmark_trends(cfg)
     with tabs[3]:
         _tab_exclusions(cfg)
 

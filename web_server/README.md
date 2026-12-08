@@ -116,6 +116,24 @@ The service unit is
 `daily/requirements.txt`, and sets `DAILY_DB` explicitly so the viewer does
 not depend on the machine hostname.
 
+The **Benchmark Trends** tab provides a single model across selected machines
+or multiple models on one machine, over the most recent 3–200 matching runs
+per machine. Purpose, precision, token counts, and metrics can be filtered
+independently of Dashboard's common-series cohort. It includes first-token,
+second-token, pipeline, throughput, and other recorded execution metrics.
+Each machine has separate metric charts with independently scaled Y axes.
+
+Choose any release or nightly build in **Baseline build**. **Baseline runs**
+selects the exact run for each machine, defaulting to that machine's newest
+non-excluded run of the selected build, independently of the history window
+and purpose filter. No other build is substituted when a machine is missing
+that baseline. Comparisons match machine, model, precision, input/output
+tokens, execution mode, and unit; missing matching series remain unnormalized.
+Repeated measurements of the same run and series are averaged. Absolute
+charts show dashed baseline values; **Improvement (%)** is positive for lower
+latency or higher throughput. The expandable table and CSV include raw values,
+baseline values, signed value changes, improvement percentages, and run IDs.
+
 Install and start it as the `sungeunk` user:
 
 ```bash
