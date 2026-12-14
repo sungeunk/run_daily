@@ -56,7 +56,13 @@ def send_teams_message(webhook: str, card: dict, max_retries: int = 3) -> bool:
                 print(f"sent: {resp.status}")
                 return True
 
-        except (ssl.SSLError, urllib.error.URLError) as e:
+        # A bare TimeoutError means the POST was sent but the response was slow; the webhook
+        # usually still posts the card, so retrying would duplicate the message.
+        except TimeoutError as e:
+            print(f"No response within timeout; message was probably delivered: {e}")
+            return True
+        # Connection-phase failures (URLError, ssl.SSLError) happen before delivery and are safe to retry.
+        except OSError as e:
             if attempt < max_retries - 1:
                 wait_time = 2 ** attempt  # exponential backoff: 1s, 2s, 4s
                 print(f"Retry {attempt + 1}/{max_retries} after {wait_time}s: {e}")
@@ -76,8 +82,10 @@ def main() -> int:
     webhook = os.environ["WEBHOOK_TO_TEAMS_CHAT"]
     card = build_card(status)
 
-    success = send_teams_message(webhook, card)
-    return 0 if success else 1
+    # Notification is best-effort; a Teams outage must not fail the benchmark pipeline.
+    if not send_teams_message(webhook, card):
+        print("WARNING: Teams notification was not delivered")
+    return 0
 
 
 if __name__ == "__main__":
