@@ -266,8 +266,10 @@ def daily_results_daily_digest(
     machine produced for ov_build with the exact purpose and triggered_by.
     Use daily_results_list_builds to find a build.
 
-    regression_events follows historical stored alerts against frozen original
-    references through the selected run. Stable day-to-day comparisons do not
+    regression_events follows stored alerts from the 21 days ending at each
+    machine's selected run against frozen original references. Older alerts
+    and fluctuation samples do not affect follow-up counts or fleet status.
+    Stable day-to-day comparisons do not
     clear alerts; two consecutive eligible runs within the original percentage
     threshold (default 5%) confirm recovery. Missing exact-series measurements
     remain unknown. Alerts and fluctuation histories are tracked by model cache.

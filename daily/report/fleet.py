@@ -368,7 +368,9 @@ def render_fleet_html(digest: Mapping[str, Any], viewer_base_url: str,
     if events:
         follow_up_section = f"""
         <h2>Unresolved Performance Regressions / Recovery</h2>
-        <p>Stored alerts remain open against their original reference, even when the
+        <p>Follow-up covers the 21 days ending at each machine's selected run.
+        Older alerts and fluctuation samples are excluded from follow-up counts
+        and fleet status. Stored alerts remain open against their original reference, even when the
         latest daily comparison is stable. Recovery requires two consecutive
         eligible runs within the original percentage threshold (default 5%).
         Missing measurements or changed model caches never clear an alert.
@@ -378,6 +380,37 @@ def render_fleet_html(digest: Mapping[str, Any], viewer_base_url: str,
         not the official day-window trend signal.</p>
         <table style="{_TABLE_STYLE}"><thead><tr>{_th("Machine")}{_th("State")}{_th("Reference build")}{_th("First bad build")}{_th("First observed")}{_th("Age (days)")}{_th("Model")}{_th("Precision")}{_th("Tokens")}{_th("Mode")}{_th("Regression vs reference")}{_th("Frozen reference")}{_th("Current")}{_th("Report")}</tr></thead>
         <tbody>{_regression_rows(events, viewer_base_url, html_report_base_url, lifecycle=True)}</tbody></table>
+        """
+    if all_events:
+        follow_up_section += """
+        <h3>State definitions</h3>
+        <ul style="font-size:13px;color:#4b5563">
+        <li><strong>New:</strong> A stored regression was first observed;
+        persistence is not yet confirmed.</li>
+        <li><strong>Ongoing:</strong> Still worse than the frozen reference
+        beyond the original percentage threshold. There are not enough
+        comparable samples or pre-alert history to confirm persistence
+        beyond normal fluctuation.</li>
+        <li><strong>Ongoing - confirmed:</strong> The median worsening of three
+        consecutive comparable samples exceeds the pre-alert fluctuation band
+        for the same series and model cache. Confirmed alerts make the fleet
+        RED; this does not identify a guilty commit or prove the root cause.</li>
+        <li><strong>Recovery pending (1/2):</strong> One eligible run is within
+        the original percentage threshold of the frozen reference
+        (default 5%); a second consecutive run is required.</li>
+        <li><strong>Recovered (2/2):</strong> Two consecutive eligible runs
+        are within that threshold; the alert is cleared.</li>
+        <li><strong>Within normal fluctuation:</strong> The median of three
+        consecutive comparable samples is within the pre-alert fluctuation
+        band; excluded from unresolved counts and fleet status.</li>
+        <li><strong>Unknown - not cleared:</strong> A valid reference or
+        matching measurement is unavailable, for example after a model-cache
+        change. Recovery cannot be established; the alert remains unresolved.</li>
+        </ul>
+        <p style="font-size:13px;color:#4b5563">New, Ongoing, Recovery pending,
+        and Unknown remain unresolved. Recovered and Within normal fluctuation
+        do not count as unresolved. Other failures or alerts may still keep
+        the fleet YELLOW or RED.</p>
         """
     if fluctuating:
         def excluded(row: Mapping[str, Any]) -> str:

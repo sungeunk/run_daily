@@ -523,6 +523,10 @@ def test_follow_up_is_visible_and_changes_delivery_identity(tmp_path) -> None:
     assert "gemma&lt;2&gt;" in rendered
     assert ">Unresolved</th>" in rendered
     assert "two consecutive" in rendered
+    assert "<h3>State definitions</h3>" in rendered
+    assert "<strong>Ongoing:</strong>" in rendered
+    assert "<strong>Ongoing - confirmed:</strong>" in rendered
+    assert "does not identify a guilty commit or prove the root cause" in rendered
     changed = {**digest, "regression_events": [{**event, "status": "recovery_pending"}]}
     assert _delivery_key(config, "24255", digest) != _delivery_key(config, "24255", changed)
 
@@ -568,7 +572,22 @@ def test_confirmed_regression_marks_machine_and_fleet_red() -> None:
 
     assert 'title="red"' in rendered.split("MTL-01</td>", 1)[1][:300]
     assert "Persistent performance regressions beyond normal fluctuation" in rendered
-    assert rendered.count("Ongoing - confirmed") == 1
+    assert rendered.count(">Ongoing - confirmed</td>") == 1
+
+
+@pytest.mark.parametrize("has_fluctuation", [False, True])
+def test_state_definitions_require_follow_up_data(has_fluctuation: bool) -> None:
+    digest = {
+        "regression_events": [
+            {"machine": "MTL-01", "model": "qwen3", "status": "fluctuation"},
+        ] if has_fluctuation else [],
+    }
+
+    rendered = render_fleet_html(digest, "http://viewer.local")
+
+    assert ("<h3>State definitions</h3>" in rendered) is has_fluctuation
+    if has_fluctuation:
+        assert "<strong>Within normal fluctuation:</strong>" in rendered
 
 
 def test_delivery_key_ignores_unrendered_machine_fields(tmp_path) -> None:

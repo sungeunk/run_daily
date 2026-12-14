@@ -1378,6 +1378,7 @@ _FLUCTUATION_HISTORY_RUNS = 20
 _CLOSED_EVENT_STATES = frozenset({"recovered", "fluctuation"})
 #: Latest post-regression samples whose median is compared with that band.
 _FLUCTUATION_LEVEL_RUNS = 3
+_REGRESSION_HISTORY_DAYS = 21
 _MAX_REGRESSION_EVENT_DETAILS = 50
 _RegressionCohort = tuple[SeriesKey, str | None, str | None]
 
@@ -1455,7 +1456,7 @@ def _regression_lifecycle(
     con: duckdb.DuckDBPyConnection, selected_rows: list[dict], *,
     purpose: str, triggered_by: str, html_report_base_url: str | None,
 ) -> tuple[list[dict], list[str]]:
-    """Replay stored alerts against frozen references, never a rolling baseline."""
+    """Replay the last 21 days of alerts against frozen references."""
     if not selected_rows:
         return [], []
     values = ",".join("(?, ?)" for _ in selected_rows)
@@ -1468,7 +1469,8 @@ def _regression_lifecycle(
                    r.triggered_by, r.description, r.ov_version, r.model_cache,
                    r.report_file, r.rawlog_path
             FROM runs_with_flags r JOIN cutoffs c ON r.machine = c.machine
-            WHERE r.ts <= c.ts AND COALESCE(r.purpose, '') = ?
+            WHERE r.ts BETWEEN c.ts - INTERVAL '{_REGRESSION_HISTORY_DAYS} days' AND c.ts
+              AND COALESCE(r.purpose, '') = ?
               AND NOT r.is_partial AND NOT r.excluded
         )
         SELECT h.*, ar.regressed_count AS stored_regressed_count,

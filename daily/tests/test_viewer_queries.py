@@ -324,6 +324,45 @@ class TestDailyDigest:
         assert event["improvement_pct"] == pytest.approx(-0.29)
         assert event["age_days"] == 1
 
+    @pytest.mark.parametrize("outside_window", [False, True])
+    def test_follow_up_uses_a_21_day_window_from_the_selected_run(
+            self, db: Path, outside_window: bool) -> None:
+        records = self._regression_cycle(db, [100, 130, 129])
+        records[-1].ts = records[1].ts + timedelta(
+            days=21, seconds=int(outside_window),
+        )
+        _write(db, [records[-1]])
+
+        digest = self._follow_up(db, records[-1])
+
+        assert digest["machines"][0]["unresolved_regressions"] == int(not outside_window)
+        assert digest["regression_events_total"] == int(not outside_window)
+        assert digest["summary"]["status"] == ("green" if outside_window else "yellow")
+        if outside_window:
+            assert digest["regression_events"] == []
+        else:
+            event, = digest["regression_events"]
+            assert event["first_bad_run_id"] == records[1].run_id
+            assert event["age_days"] == 21
+
+    def test_expired_alert_does_not_shadow_a_recent_reference(self, db: Path) -> None:
+        records = self._regression_cycle(
+            db, [100, 130, 130, 160, 159], additional_alerts=(3,),
+        )
+        for idx in range(2, len(records)):
+            records[idx].ts = BASE_TS + timedelta(days=57 + idx)
+        _write(db, records)
+
+        digest = self._follow_up(db, records[-1])
+
+        event, = digest["regression_events"]
+        assert event["first_bad_run_id"] == records[3].run_id
+        assert event["baseline_run_id"] == records[2].run_id
+        assert event["baseline_value"] == 130
+        assert event["age_days"] == 1
+        assert digest["machines"][0]["unresolved_regressions"] == 1
+        assert digest["regression_events_total"] == 1
+
     @pytest.mark.parametrize(("level", "expected"), [(109, "fluctuation"), (120, "ongoing")])
     def test_open_alert_within_prior_fluctuation_is_excluded(
             self, db: Path, level: float, expected: str):
@@ -493,19 +532,19 @@ class TestDailyDigest:
         # Only the eligible samples (cycle-2 and cycle-4) count.
         assert event["recovery_count"] == 2
 
-    def test_throughput_direction_and_old_alerts_are_preserved(self, db: Path):
+    def test_throughput_direction_is_preserved_within_the_history_window(self, db: Path):
         records = self._regression_cycle(db, [100, 70, 71])
         for record in records:
             record.perf[0].unit = "tps"
         records[1].analysis["regressions"][0]["unit"] = "tps"
         records[1].analysis["regressions"][0]["improvement_pct"] = -0.3
-        records[2].ts += timedelta(days=60)
+        records[2].ts += timedelta(days=20)
         _write(db, records)
 
         event, = self._follow_up(db, records[2])["regression_events"]
         assert event["status"] == "ongoing"
         assert event["improvement_pct"] == pytest.approx(-0.29)
-        assert event["age_days"] == 61
+        assert event["age_days"] == 21
 
     def test_later_alert_does_not_replace_reference_and_infer_is_diagnostic(self, db: Path):
         records = self._regression_cycle(db, [100, 130, 140])

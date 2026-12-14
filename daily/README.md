@@ -131,6 +131,10 @@ python daily/generate_fleet_report.py \
 조합을 재발송하려면 `--force`를 추가한다. 자세한 설계는
 `daily/FLEET_REPORT_PLAN.md`를 참고한다.
 
+지속 성능 회귀/복구 추적은 각 머신의 선택된 run 시점 기준 최근 21일만
+사용한다. 경계 시점은 포함하며, 더 오래된 회귀와 변동성 표본은 추적 건수와
+fleet 상태에 반영하지 않는다. 개별 run에 저장된 당일 성능 비교는 유지한다.
+
 ### 메일 포맷 빠른 검증 (전체 daily 없이)
 
 Jenkins 전체 LLM daily 를 돌리지 않고, 메일 본문 포맷 회귀만 빠르게 확인하려면
