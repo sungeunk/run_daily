@@ -7,6 +7,7 @@ it :class:`RunRecord` instances; it upserts and commits per run.
 from __future__ import annotations
 
 import logging
+import math
 from pathlib import Path
 
 import duckdb
@@ -449,6 +450,14 @@ def _upsert_analysis(con: duckdb.DuckDBPyConnection, rec: RunRecord) -> None:
     con.execute("DELETE FROM analysis_comparisons WHERE run_id = ?", [rec.run_id])
     rows = []
     comparison_entries = analysis.get("regressions") or analysis.get("top_regressions") or []
+    config = analysis.get("config_snapshot")
+    threshold = config.get("pct_threshold") if isinstance(config, dict) else None
+    if threshold is not None and (
+        isinstance(threshold, bool) or not isinstance(threshold, (float, int))
+        or not math.isfinite(threshold) or threshold <= 0
+    ):
+        log.warning("Ignoring invalid analysis percentage threshold for run %s", rec.run_id)
+        threshold = None
     for entry in comparison_entries:
         if not isinstance(entry, dict):
             continue
@@ -460,6 +469,7 @@ def _upsert_analysis(con: duckdb.DuckDBPyConnection, rec: RunRecord) -> None:
             entry.get("current_value"), entry.get("baseline_value"),
             entry.get("improvement_pct"),
             str(entry.get("verdict") or "regressed"),
+            threshold,
             entry.get("history_count"), entry.get("history_median"),
             entry.get("history_mad"), entry.get("worsening_z"),
             entry.get("reference_source"),
@@ -472,9 +482,9 @@ def _upsert_analysis(con: duckdb.DuckDBPyConnection, rec: RunRecord) -> None:
             INSERT INTO analysis_comparisons (
                 run_id, baseline_run_id, model, precision, in_token,
                 out_token, exec_mode, unit, current_value, baseline_value,
-                improvement_pct, verdict, history_count, history_median,
+                improvement_pct, verdict, threshold_pct, history_count, history_median,
                 history_mad, worsening_z, reference_source
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             list(deduped.values()),
         )

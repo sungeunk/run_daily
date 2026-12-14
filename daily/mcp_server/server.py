@@ -266,6 +266,16 @@ def daily_results_daily_digest(
     machine produced for ov_build with the exact purpose and triggered_by.
     Use daily_results_list_builds to find a build.
 
+    regression_events follows historical stored alerts against frozen original
+    references through the selected run. Stable day-to-day comparisons do not
+    clear alerts; two consecutive eligible runs within the original percentage
+    threshold (default 5%) confirm recovery. Missing exact-series measurements
+    remain unknown. Alerts and fluctuation histories are tracked by model cache.
+    A median over three consecutive comparable samples outside normal fluctuation
+    confirms ongoing regressions. The response includes up to 50 detail rows
+    (confirmed and unresolved first); regression_events_total, counts, and
+    status are computed before truncation. This is separate from the trend scan.
+
     Args:
         ov_build: Build number as stored in runs.ov_build, e.g. '23107'.
         ov_sha: Optional exact OpenVINO commit SHA to distinguish custom builds

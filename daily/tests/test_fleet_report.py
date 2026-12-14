@@ -497,6 +497,79 @@ def test_delivery_key_ignores_unrendered_improvements(tmp_path) -> None:
 
     assert _delivery_key(config, "23107", digest) == _delivery_key(config, "23107", changed)
 
+def test_follow_up_is_visible_and_changes_delivery_identity(tmp_path) -> None:
+    config = _config(tmp_path)
+    event = {
+        "machine": "MTL-01", "model": "gemma<2>", "precision": "INT4",
+        "in_token": 41, "out_token": 256, "exec_mode": "1st", "unit": "ms",
+        "status": "ongoing", "baseline_ov_version": "24227-good",
+        "first_bad_ov_version": "24235-bad", "first_bad_ts": "2026-12-08T04:04:00",
+        "age_days": 1, "baseline_value": 338.0, "current_value": 3225.0,
+        "improvement_pct": -8.54,
+    }
+    digest = {
+        "summary": {"status": "yellow"},
+        "machines": [{"machine": "MTL-01", "performance": {"regressed": 0},
+                      "unresolved_regressions": 1}],
+        "regression_events": [event],
+    }
+    rendered = render_fleet_html(digest, "http://viewer.local")
+
+    assert "Unresolved Performance Regressions / Recovery" in rendered
+    assert "Ongoing" in rendered
+    assert "24227-good" in rendered and "24235-bad" in rendered
+    assert "2026-12-08 04:04" in rendered
+    assert "338.000 ms" in rendered and "3225.000 ms" in rendered
+    assert "gemma&lt;2&gt;" in rendered
+    assert ">Unresolved</th>" in rendered
+    assert "two consecutive" in rendered
+    changed = {**digest, "regression_events": [{**event, "status": "recovery_pending"}]}
+    assert _delivery_key(config, "24255", digest) != _delivery_key(config, "24255", changed)
+
+
+def test_open_regression_marks_passing_machine_and_hides_fluctuation() -> None:
+    noisy = {
+        "machine": "MTL-01", "model": "qwen3-8b", "in_token": 40, "exec_mode": "2nd",
+        "status": "fluctuation", "fluctuation_level_pct": 0.066,
+        "fluctuation_band_pct": 0.073,
+    }
+    digest = {
+        "summary": {"status": "yellow"},
+        "machines": [
+            {"machine": "MTL-01", "status": "success", "performance": {"regressed": 0},
+             "unresolved_regressions": 1},
+            {"machine": "LNL-03", "status": "success", "performance": {"regressed": 0},
+             "unresolved_regressions": 0},
+        ],
+        "regression_events": [{**noisy, "model": "gemma-2", "status": "ongoing"}, noisy],
+    }
+    rendered = render_fleet_html(digest, "http://viewer.local")
+
+    mtl, lnl = rendered.split("MTL-01</td>", 1)[1], rendered.split("LNL-03</td>", 1)[1]
+    assert 'title="yellow"' in mtl[:300] and 'title="success"' in lnl[:300]
+    table = rendered.split("Unresolved Performance Regressions", 1)[1].split("</table>")[0]
+    assert "gemma-2" in table and "qwen3-8b" not in table
+    assert "Excluded as normal fluctuation (1)" in rendered
+    assert "6.6% &le; normal 7.3%" in rendered
+
+
+def test_confirmed_regression_marks_machine_and_fleet_red() -> None:
+    event = {"machine": "MTL-01", "model": "gemma-2", "status": "ongoing",
+             "confirmed": True}
+    digest = {
+        "summary": {"status": "red", "failed_machines": 0},
+        "machines": [
+            {"machine": "MTL-01", "status": "success", "performance": {"regressed": 0},
+             "unresolved_regressions": 2, "confirmed_regressions": 1},
+        ],
+        "regression_events": [event, {**event, "model": "qwen3", "confirmed": False}],
+    }
+    rendered = render_fleet_html(digest, "http://viewer.local")
+
+    assert 'title="red"' in rendered.split("MTL-01</td>", 1)[1][:300]
+    assert "Persistent performance regressions beyond normal fluctuation" in rendered
+    assert rendered.count("Ongoing - confirmed") == 1
+
 
 def test_delivery_key_ignores_unrendered_machine_fields(tmp_path) -> None:
     config = _config(tmp_path)

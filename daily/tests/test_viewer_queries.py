@@ -267,6 +267,306 @@ class TestDailyDigest:
         assert row["series_success"] == 1, "the infer twin is not a success"
         assert row["series_failed"] == 1, "the missing token series must show"
 
+    def _regression_cycle(self, db: Path, values: list[float],
+                          alert_idx: int = 1, *,
+                          additional_alerts: tuple[int, ...] = ()) -> list[RunRecord]:
+        records = [
+            self._cycle_run(
+                f"cycle-{idx}", MACHINE, BASE_TS + timedelta(days=idx), str(24227 + idx),
+            )
+            for idx in range(len(values))
+        ]
+        for idx, (record, value) in enumerate(zip(records, values)):
+            is_alert = idx == alert_idx or idx in additional_alerts
+            record.perf[0].value = value
+            record.expected_cases = 1
+            record.analysis = {
+                "overall_status": "yellow" if is_alert else "green",
+                "baseline": {"run_id": f"cycle-{max(0, idx - 1)}"},
+                "performance": {
+                    "compared": 1, "improved": 0,
+                    "same": int(not is_alert),
+                    "regressed": int(is_alert),
+                },
+                "regressions": [{
+                    "model": "llama", "precision": "INT4", "in_token": 32,
+                    "out_token": 128, "exec_mode": "2nd", "unit": "ms",
+                    "baseline_value": values[idx - 1], "current_value": value,
+                    "improvement_pct": -(value - values[idx - 1]) / values[idx - 1],
+                    "verdict": "regressed",
+                }] if is_alert else [],
+            }
+        _write(db, records)
+        return records
+
+    def _follow_up(self, db: Path, record: RunRecord) -> dict:
+        return q.daily_digest(
+            db, ov_build=record.ov_build, purpose="daily_pipeline timer",
+            triggered_by="timer", expected_machines=[MACHINE], top_regressions=0,
+        )
+
+    def test_stable_daily_delta_keeps_original_regression_open(self, db: Path):
+        records = self._regression_cycle(db, [100, 130, 129, 100, 100])
+
+        digest = self._follow_up(db, records[2])
+
+        assert digest["top_regressions"] == []
+        assert digest["machines"][0]["performance"]["regressed"] == 0
+        assert digest["machines"][0]["unresolved_regressions"] == 1
+        assert digest["summary"]["status"] == "yellow"
+        event, = digest["regression_events"]
+        assert event["status"] == "ongoing"
+        assert event["baseline_run_id"] == records[0].run_id
+        assert event["baseline_ov_version"] == records[0].ov_version
+        assert event["first_bad_ov_version"] == records[1].ov_version
+        assert event["baseline_value"] == 100
+        assert event["current_value"] == 129
+        assert event["improvement_pct"] == pytest.approx(-0.29)
+        assert event["age_days"] == 1
+
+    @pytest.mark.parametrize(("level", "expected"), [(109, "fluctuation"), (120, "ongoing")])
+    def test_open_alert_within_prior_fluctuation_is_excluded(
+            self, db: Path, level: float, expected: str):
+        history = [100, 101, 99, 110, 100, 98, 111, 100, 101, 99]
+        records = self._regression_cycle(
+            db, [*history, 130, level, level], alert_idx=len(history))
+
+        digest = self._follow_up(db, records[-1])
+
+        event, = digest["regression_events"]
+        assert event["status"] == expected
+        assert event["fluctuation_band_pct"] == pytest.approx(0.1121, abs=0.001)
+        unresolved = 0 if expected == "fluctuation" else 1
+        assert digest["machines"][0]["unresolved_regressions"] == unresolved
+        assert event["confirmed"] is bool(unresolved)
+        assert digest["machines"][0]["confirmed_regressions"] == unresolved
+        assert digest["summary"]["status"] == ("green" if unresolved == 0 else "red")
+
+    def test_alert_without_fluctuation_history_is_not_confirmed(self, db: Path):
+        records = self._regression_cycle(db, [100, 130, 129, 128, 130])
+
+        digest = self._follow_up(db, records[-1])
+
+        event, = digest["regression_events"]
+        assert event["status"] == "ongoing" and event["confirmed"] is False
+        assert digest["summary"]["status"] == "yellow"
+
+    def test_normal_fluctuation_uses_only_the_reference_model_cache(self, db: Path) -> None:
+        records = self._regression_cycle(db, [150] * 13 + [100] * 7 + [130] * 3, 20)
+        for idx, record in enumerate(records):
+            record.model_cache = "cache-a" if idx < 13 else "cache-b"
+        _write(db, records)
+
+        digest = self._follow_up(db, records[-1])
+
+        event, = digest["regression_events"]
+        assert event["status"] == "ongoing" and event["confirmed"] is True
+        assert digest["summary"]["status"] == "red"
+
+    def test_old_cache_alert_does_not_shadow_an_alert_in_a_new_cache(self, db: Path) -> None:
+        records = self._regression_cycle(
+            db, [100, 130] + [100] * 7 + [130] * 3, additional_alerts=(9,),
+        )
+        for idx, record in enumerate(records):
+            record.model_cache = "cache-a" if idx < 2 else "cache-b"
+        _write(db, records)
+
+        digest = self._follow_up(db, records[-1])
+        events = {event["first_bad_run_id"]: event for event in digest["regression_events"]}
+
+        assert events[records[1].run_id]["status"] == "unknown"
+        assert events[records[1].run_id]["current_value"] is None
+        assert events[records[9].run_id]["confirmed"] is True
+        assert digest["machines"][0]["unresolved_regressions"] == 2
+        assert digest["summary"]["status"] == "red"
+
+    def test_recovery_does_not_drop_a_new_alert_on_the_same_run(self, db: Path) -> None:
+        records = self._regression_cycle(
+            db, [100, 130, 90, 102, 102], additional_alerts=(3,),
+        )
+
+        events = self._follow_up(db, records[3])["regression_events"]
+        assert {event["status"] for event in events} == {"new", "recovered"}
+        digest = self._follow_up(db, records[4])
+        event, = digest["regression_events"]
+        assert event["baseline_value"] == 90
+        assert event["first_bad_run_id"] == records[3].run_id
+        assert event["status"] == "ongoing"
+        assert digest["machines"][0]["performance"]["regressed"] == 0
+        assert digest["summary"]["status"] == "yellow"
+
+    def test_ingested_threshold_is_used_to_confirm_recovery(self, db: Path) -> None:
+        records = self._regression_cycle(db, [100, 130, 104, 104])
+        records[1].analysis["config_snapshot"] = {"pct_threshold": 0.03}
+        _write(db, [records[1]])
+
+        digest = self._follow_up(db, records[-1])
+
+        event, = digest["regression_events"]
+        assert event["status"] == "ongoing"
+        assert event["recovery_tolerance"] == pytest.approx(0.03)
+        assert digest["machines"][0]["unresolved_regressions"] == 1
+
+    def test_follow_up_limits_detail_without_capping_alert_counts(self, db: Path) -> None:
+        records = self._regression_cycle(db, [100] * 7 + [130] * 3, alert_idx=7)
+        models = [f"model-{idx:02}" for idx in range(51)]
+        for record in records:
+            sample = record.perf[0]
+            record.perf = [PerfRow(model, "INT4", 32, 128, "2nd", sample.value, "ms")
+                           for model in models]
+            record.expected_cases = len(models)
+        alert = records[7].analysis
+        alert["performance"].update(compared=len(models), regressed=len(models))
+        alert["regressions"] = [{**alert["regressions"][0], "model": model}
+                                for model in models]
+        _write(db, records)
+
+        digest = self._follow_up(db, records[-1])
+
+        assert len(digest["regression_events"]) == 50
+        assert digest["regression_events_total"] == 51
+        assert digest["machines"][0]["unresolved_regressions"] == 51
+        assert digest["machines"][0]["confirmed_regressions"] == 51
+        assert digest["summary"]["status"] == "red"
+        assert any("Showing 50 of 51" in warning for warning in digest["warnings"])
+
+    def test_recovery_needs_two_consecutive_runs_and_can_reopen(self, db: Path):
+        records = self._regression_cycle(db, [100, 130, 103, 130, 103, 102, 125])
+        records[-1].analysis = records[1].analysis
+        _write(db, [records[-1]])
+
+        pending = self._follow_up(db, records[2])
+        assert pending["regression_events"][0]["status"] == "recovery_pending"
+        assert pending["summary"]["status"] == "yellow"
+        assert self._follow_up(db, records[3])["regression_events"][0]["status"] == "ongoing"
+        assert self._follow_up(db, records[4])["regression_events"][0]["recovery_count"] == 1
+        recovered = self._follow_up(db, records[5])
+        assert recovered["regression_events"][0]["status"] == "recovered"
+        assert recovered["machines"][0]["unresolved_regressions"] == 0
+        assert recovered["summary"]["status"] == "green"
+        reopened = self._follow_up(db, records[6])
+        assert reopened["regression_events"][0]["status"] == "new"
+        assert reopened["regression_events"][0]["first_bad_run_id"] == records[6].run_id
+
+    @pytest.mark.parametrize("change", ["missing", "tokens", "unit", "invalid", "cache"])
+    def test_unmatched_measurement_never_clears_alert(self, db: Path, change: str):
+        records = self._regression_cycle(db, [100, 130, 102, 101, 100])
+        record = records[3]
+        if change == "missing":
+            record.perf.clear()
+        elif change == "tokens":
+            record.perf[0].in_token = 64
+        elif change == "unit":
+            record.perf[0].unit = "s"
+        elif change == "cache":
+            records[0].model_cache = records[1].model_cache = "original"
+            record.model_cache = "replacement"
+            records[4].model_cache = "original"
+            _write(db, records[:2])
+            _write(db, [records[4]])
+        else:
+            record.perf[0].value = float("nan")
+        _write(db, [record])
+
+        unknown = self._follow_up(db, record)
+        assert unknown["regression_events"][0]["status"] == "unknown"
+        assert unknown["summary"]["status"] == "yellow"
+        assert any("recovery is unknown" in warning for warning in unknown["warnings"])
+        assert self._follow_up(db, records[4])["regression_events"][0]["status"] == "recovery_pending"
+
+    @pytest.mark.parametrize("scope", ["trigger", "purpose", "excluded", "partial"])
+    def test_ineligible_runs_do_not_confirm_recovery(self, db: Path, scope: str):
+        records = self._regression_cycle(db, [100, 130, 102, 101, 100])
+        record = records[3]
+        if scope == "trigger":
+            record.triggered_by = "manual"
+        elif scope == "purpose":
+            record.purpose = "PR validation"
+        elif scope == "partial":
+            record.test_filter = "llama"
+        _write(db, [record])
+        if scope == "excluded":
+            w.add_exclusion(db, record.run_id, MACHINE, "20260104_1200", "test")
+
+        event, = self._follow_up(db, records[4])["regression_events"]
+        assert event["status"] == "recovered"
+        # Only the eligible samples (cycle-2 and cycle-4) count.
+        assert event["recovery_count"] == 2
+
+    def test_throughput_direction_and_old_alerts_are_preserved(self, db: Path):
+        records = self._regression_cycle(db, [100, 70, 71])
+        for record in records:
+            record.perf[0].unit = "tps"
+        records[1].analysis["regressions"][0]["unit"] = "tps"
+        records[1].analysis["regressions"][0]["improvement_pct"] = -0.3
+        records[2].ts += timedelta(days=60)
+        _write(db, records)
+
+        event, = self._follow_up(db, records[2])["regression_events"]
+        assert event["status"] == "ongoing"
+        assert event["improvement_pct"] == pytest.approx(-0.29)
+        assert event["age_days"] == 61
+
+    def test_later_alert_does_not_replace_reference_and_infer_is_diagnostic(self, db: Path):
+        records = self._regression_cycle(db, [100, 130, 140])
+        records[2].analysis = {
+            **records[1].analysis,
+            "baseline": {"run_id": records[1].run_id},
+            "regressions": [
+                {**records[1].analysis["regressions"][0], "baseline_value": 130},
+                {**records[1].analysis["regressions"][0], "exec_mode": "2nd-infer"},
+            ],
+        }
+        _write(db, [records[2]])
+
+        event, = self._follow_up(db, records[2])["regression_events"]
+        assert event["baseline_value"] == 100
+        assert event["first_bad_run_id"] == records[1].run_id
+
+    def test_missing_historical_details_are_not_reported_as_healthy(self, db: Path):
+        records = self._regression_cycle(db, [100, 130, 100, 100])
+        records[1].analysis["performance"]["regressed"] = 2
+        _write(db, [records[1]])
+
+        digest = self._follow_up(db, records[3])
+
+        assert digest["summary"]["status"] == "yellow"
+        assert digest["regression_events"][0]["status"] == "recovered"
+        assert any("coverage is incomplete" in warning for warning in digest["warnings"])
+
+    def test_mtl_ww50_regression_stays_visible(self, db: Path):
+        records = self._regression_cycle(db, [338.27917, 3227.38892, 3225.13184])
+        for record, version in zip(records, (
+            "2027.0.0-24227-f32f9967126",
+            "2027.0.0-24235-68beeef5156",
+            "2027.0.0-24255-43afa564d34",
+        )):
+            record.ov_version = version
+            record.ov_build = version.split("-")[1]
+        _write(db, records)
+
+        event, = self._follow_up(db, records[2])["regression_events"]
+        assert event["status"] == "ongoing"
+        assert event["baseline_ov_version"] == records[0].ov_version
+        assert event["first_bad_ov_version"] == records[1].ov_version
+        assert -event["improvement_pct"] * 100 == pytest.approx(853.39, abs=0.01)
+
+    def test_missing_machine_keeps_open_alert_unknown(self, db: Path):
+        self._regression_cycle(db, [100, 130])
+        other = self._cycle_run("other", "TEST-02", BASE_TS + timedelta(days=2), "24255")
+        _write(db, [other])
+
+        digest = q.daily_digest(
+            db, ov_build="24255", purpose="daily_pipeline timer",
+            triggered_by="timer", expected_machines=[MACHINE, "TEST-02"],
+        )
+
+        assert digest["summary"]["status"] == "incomplete"
+        assert digest["machines"][0]["unresolved_regressions"] == 1
+        event, = digest["regression_events"]
+        assert event["status"] == "unknown"
+        assert event["current_value"] is None
+
     def test_run_detail_returns_exact_run_and_issues(self, db: Path):
         rec = _record(0, value=100.0, triggered_by="scheduler")
         rec.total_tests, rec.passed_tests, rec.failed_tests = 1, 0, 1

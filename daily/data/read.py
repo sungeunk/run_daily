@@ -7,13 +7,16 @@ per-call connection cost is paid once per cache bucket.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections import Counter, deque
+from collections.abc import Iterator, Sequence
 import datetime as dt
 from functools import lru_cache
+from itertools import groupby
 from pathlib import Path
 import logging
 import math
 import re
+import statistics
 import time
 from urllib.parse import quote, urlparse
 
@@ -25,7 +28,8 @@ from .counts import (count_success_series, counts_are_consistent,
 from .filters import parse_triggered_by
 from .series import (direction_label_sql, direction_sign,
                      exclude_infer_sql, normalize_unit_sql,
-                     normalize_value_sql, series_key_sql)
+                     normalize_value_sql, series_key_sql, SERIES_KEY_COLUMNS,
+                     SeriesKey)
 from .stats import MAD_TO_SIGMA
 from .verdict import VerdictThresholds, improvement_pct, verdict_from_pct
 
@@ -1368,6 +1372,281 @@ def _html_report_url(base_url: str | None, row: dict) -> str | None:
     )
 
 
+#: Pre-regression samples used to describe a series' normal fluctuation.
+_FLUCTUATION_HISTORY_RUNS = 20
+#: Follow-up states that neither count as unresolved nor color the fleet.
+_CLOSED_EVENT_STATES = frozenset({"recovered", "fluctuation"})
+#: Latest post-regression samples whose median is compared with that band.
+_FLUCTUATION_LEVEL_RUNS = 3
+_MAX_REGRESSION_EVENT_DETAILS = 50
+_RegressionCohort = tuple[SeriesKey, str | None, str | None]
+
+
+def _fluctuation_band(values: Sequence[float], reference: float,
+                      unit: str | None) -> float | None:
+    """Worst worsening fraction a series reached before its alert, as noise.
+
+    The band is the larger of the 90th percentile of pre-regression worsening
+    excursions and their median + z_threshold robust sigmas, both relative to
+    the frozen reference, so a series that routinely swings by 8% does not
+    keep an 8% alert open. ``None`` when there are too few samples.
+    """
+    worsening = sorted(
+        -pct for pct in (improvement_pct(v, reference, unit) for v in values)
+        if pct is not None
+    )
+    if len(worsening) < _COMPARE_CONFIG.min_baseline_points:
+        return None
+    position = 0.9 * (len(worsening) - 1)
+    lower = math.floor(position)
+    upper = min(lower + 1, len(worsening) - 1)
+    p90 = worsening[lower] + (worsening[upper] - worsening[lower]) * (position - lower)
+    center = statistics.median(worsening)
+    mad = statistics.median(abs(value - center) for value in worsening)
+    return max(p90, center + _COMPARE_CONFIG.z_threshold * MAD_TO_SIGMA * mad)
+
+
+def _regression_samples(
+    con: duckdb.DuckDBPyConnection, run_ids: list[str],
+) -> Iterator[dict]:
+    """Stream alerts and exact-series measurements in replay order."""
+    cursor = con.execute(f"""
+        WITH eligible AS (
+            SELECT unnest(ids) AS run_id, generate_subscripts(ids, 1) AS replay_order
+            FROM (SELECT ?::VARCHAR[] AS ids)
+        ), alerts AS (
+            SELECT a.run_id, r.machine, {series_key_sql('a')}, a.unit,
+                   a.baseline_run_id, a.baseline_value, a.threshold_pct,
+                   a.reference_source, b.ov_version AS baseline_ov_version,
+                   b.model_cache AS baseline_model_cache
+            FROM analysis_comparisons a JOIN eligible e USING (run_id)
+            JOIN runs r USING (run_id)
+            LEFT JOIN runs b ON b.run_id = a.baseline_run_id
+                AND b.machine = r.machine AND b.ts < r.ts
+            WHERE a.verdict = 'regressed' AND {exclude_infer_sql('a.exec_mode')}
+        ), keys AS (
+            SELECT DISTINCT machine, {series_key_sql()}, unit FROM alerts
+        ), samples AS (
+            SELECT p.run_id, {series_key_sql('p')}, p.unit, p.value
+            FROM perf p JOIN eligible e USING (run_id) JOIN runs r USING (run_id)
+            JOIN keys k ON r.machine = k.machine
+                AND {' AND '.join(f'p.{c} = k.{c}' for c in SERIES_KEY_COLUMNS)}
+                AND p.unit IS NOT DISTINCT FROM k.unit
+        ), matched AS (
+            SELECT COALESCE(a.run_id, p.run_id) AS run_id,
+                   {', '.join(f'COALESCE(a.{c}, p.{c}) AS {c}' for c in (*SERIES_KEY_COLUMNS, 'unit'))},
+                   p.value, a.run_id IS NOT NULL AS is_alert, a.baseline_run_id,
+                   a.baseline_value, a.threshold_pct, a.reference_source,
+                   a.baseline_ov_version, a.baseline_model_cache
+            FROM samples p FULL OUTER JOIN alerts a ON p.run_id = a.run_id
+                AND {' AND '.join(f'p.{c} = a.{c}' for c in SERIES_KEY_COLUMNS)}
+                AND p.unit IS NOT DISTINCT FROM a.unit
+        )
+        SELECT e.replay_order, m.* EXCLUDE (run_id)
+        FROM eligible e LEFT JOIN matched m USING (run_id)
+        ORDER BY e.replay_order
+    """, [run_ids])
+    columns = [column[0] for column in cursor.description]
+    while batch := cursor.fetchmany(2048):
+        yield from (dict(zip(columns, row)) for row in batch)
+
+
+def _regression_lifecycle(
+    con: duckdb.DuckDBPyConnection, selected_rows: list[dict], *,
+    purpose: str, triggered_by: str, html_report_base_url: str | None,
+) -> tuple[list[dict], list[str]]:
+    """Replay stored alerts against frozen references, never a rolling baseline."""
+    if not selected_rows:
+        return [], []
+    values = ",".join("(?, ?)" for _ in selected_rows)
+    params = [
+        value for row in selected_rows for value in (row["machine"], row["ts"])
+    ]
+    history = con.execute(f"""
+        WITH cutoffs(machine, ts) AS (VALUES {values}), historical_runs AS (
+            SELECT r.machine, r.run_id, r.ts, r.ingested_at, r.purpose,
+                   r.triggered_by, r.description, r.ov_version, r.model_cache,
+                   r.report_file, r.rawlog_path
+            FROM runs_with_flags r JOIN cutoffs c ON r.machine = c.machine
+            WHERE r.ts <= c.ts AND COALESCE(r.purpose, '') = ?
+              AND NOT r.is_partial AND NOT r.excluded
+        )
+        SELECT h.*, ar.regressed_count AS stored_regressed_count,
+               COALESCE(details.n, 0) AS stored_regression_details
+        FROM historical_runs h
+        LEFT JOIN analysis_results ar USING (run_id)
+        LEFT JOIN (
+            SELECT run_id, count(*) AS n FROM analysis_comparisons a
+            JOIN historical_runs USING (run_id)
+            WHERE a.verdict = 'regressed' AND {exclude_infer_sql('a.exec_mode')}
+            GROUP BY run_id
+        ) details USING (run_id)
+        ORDER BY h.ts, h.ingested_at ASC NULLS FIRST, h.run_id
+    """, [*params, purpose]).fetchdf().to_dict(orient="records")
+    history = [
+        row for row in history
+        if _effective_triggered_by(row, fallback=triggered_by) == triggered_by
+    ]
+    # Stop at the selected run even when another run has the same timestamp.
+    selected_ids = {str(row["machine"]): str(row["run_id"]) for row in selected_rows}
+    stopped: set[str] = set()
+    eligible = []
+    for row in history:
+        machine = str(row["machine"])
+        if machine not in stopped:
+            eligible.append(row)
+        if str(row["run_id"]) == selected_ids[machine]:
+            stopped.add(machine)
+    run_ids = [str(row["run_id"]) for row in eligible]
+    incomplete_machines = sorted({
+        str(row["machine"]) for row in eligible
+        if row["stored_regressed_count"] is not None
+        and row["stored_regressed_count"] > row["stored_regression_details"]
+    })
+    warnings = [
+        "Regression follow-up coverage is incomplete for "
+        + ", ".join(incomplete_machines)
+        + ": historical stored totals exceed available detail rows; "
+        "unresolved counts cover known alerts only."
+    ] if incomplete_machines else []
+    if not any(row["stored_regression_details"] for row in eligible):
+        return [], warnings
+
+    series_history: dict[str, dict[_RegressionCohort, deque[float]]] = {}
+    active_by_machine: dict[str, dict[_RegressionCohort, dict]] = {}
+    resolved: list[dict] = []
+    for order, rows in groupby(
+        _regression_samples(con, run_ids), key=lambda row: row["replay_order"],
+    ):
+        run = eligible[order - 1]
+        run_id, machine = str(run["run_id"]), str(run["machine"])
+        cache = run["model_cache"] or None
+        active = active_by_machine.setdefault(machine, {})
+        pre_values = series_history.setdefault(machine, {})
+        samples: dict[_RegressionCohort, float] = {}
+        alerts: dict[_RegressionCohort, dict] = {}
+        for row in rows:
+            if row["model"] is None:
+                continue
+            cohort = (SeriesKey.from_row(row), row["unit"], cache)
+            value = row["value"]
+            if value is not None and math.isfinite(value) and value > 0:
+                samples[cohort] = value
+            if row["is_alert"]:
+                alerts[cohort] = row
+
+        report_url = _html_report_url(html_report_base_url, run)
+        for cohort, event in list(active.items()):
+            current = samples.get(cohort)
+            pct = improvement_pct(current, event["baseline_value"], cohort[1])
+            event.update(
+                run_id=run_id, current_value=current if pct is not None else None,
+                improvement_pct=pct,
+                ov_version=run["ov_version"], ts=run["ts"],
+                report_file=run["report_file"], rawlog_path=run["rawlog_path"],
+                html_report_url=report_url,
+                age_days=(run["ts"] - event["first_bad_ts"]).days,
+            )
+            if pct is None:
+                event.update(status="unknown", recovery_count=0)
+                event["_worsening"].clear()
+            elif pct <= -event["recovery_tolerance"]:
+                event.update(status="ongoing", recovery_count=0)
+                event["_worsening"].append(-pct)
+            else:
+                event["_worsening"].append(-pct)
+                event["recovery_count"] += 1
+                event["status"] = (
+                    "recovered" if event["recovery_count"] >= 2 else "recovery_pending"
+                )
+                if event["status"] == "recovered":
+                    if run_id == selected_ids[machine]:
+                        resolved.append(event)
+                    del active[cohort]
+        for cohort, alert in alerts.items():
+            series, unit, _ = cohort
+            tolerance = alert.get("threshold_pct")
+            if tolerance is None or not math.isfinite(tolerance) or tolerance <= 0:
+                tolerance = _COMPARE_CONFIG.pct_threshold
+            baseline = alert.get("baseline_value")
+            reference_cache = alert.get("baseline_model_cache") or None
+            valid_reference = (
+                baseline is not None and math.isfinite(baseline) and baseline > 0
+                and (reference_cache is None or reference_cache == cache)
+            )
+            existing = active.get(cohort)
+            if existing is not None and (existing["baseline_value"] is not None
+                                         or not valid_reference):
+                continue
+            first_value = samples.get(cohort)
+            first_pct = (
+                improvement_pct(first_value, baseline, unit)
+                if valid_reference else None
+            )
+            active[cohort] = {
+                **dict(zip(SERIES_KEY_COLUMNS, series.as_tuple())),
+                "machine": machine,
+                "unit": unit,
+                "run_id": run_id,
+                "baseline_run_id": alert["baseline_run_id"],
+                "baseline_ov_version": alert["baseline_ov_version"],
+                "baseline_value": baseline if valid_reference else None,
+                "reference_source": alert["reference_source"],
+                "current_value": first_value if first_pct is not None else None,
+                "improvement_pct": first_pct,
+                "status": "new" if first_pct is not None else "unknown",
+                "first_bad_run_id": run_id,
+                "first_bad_ov_version": run["ov_version"],
+                "first_bad_ts": run["ts"],
+                "ov_version": run["ov_version"],
+                "ts": run["ts"],
+                "report_file": run["report_file"],
+                "rawlog_path": run["rawlog_path"],
+                "age_days": 0,
+                "recovery_count": 0,
+                "recovery_tolerance": tolerance,
+                "reference_model_cache": reference_cache or cache,
+                "html_report_url": report_url,
+                "_band": (
+                    _fluctuation_band(pre_values.get(cohort, ()), baseline, unit)
+                    if valid_reference else None
+                ),
+                "_worsening": deque(
+                    [] if first_pct is None else [-first_pct], maxlen=_FLUCTUATION_LEVEL_RUNS,
+                ),
+            }
+        for cohort, value in samples.items():
+            if cohort not in pre_values:
+                pre_values[cohort] = deque(maxlen=_FLUCTUATION_HISTORY_RUNS)
+            pre_values[cohort].append(value)
+    result = [event for active in active_by_machine.values() for event in active.values()]
+    result.extend(resolved)
+    for event in result:
+        band = event.pop("_band")
+        recent = event.pop("_worsening")
+        event["confirmed"] = False
+        if selected_ids[event["machine"]] == "":
+            event.update(status="unknown", current_value=None, improvement_pct=None,
+                         recovery_count=0)
+        elif (event["status"] in {"ongoing", "recovery_pending"}
+              and band is not None and len(recent) == _FLUCTUATION_LEVEL_RUNS):
+            level = statistics.median(recent)
+            event.update(fluctuation_band_pct=band, fluctuation_level_pct=level)
+            if level <= band:
+                event["status"] = "fluctuation"
+            elif event["status"] == "ongoing":
+                event["confirmed"] = True
+    result.sort(key=lambda row: (
+        not row["confirmed"],
+        row["status"] in _CLOSED_EVENT_STATES,
+        float(row["improvement_pct"]) if row["improvement_pct"] is not None
+        and math.isfinite(row["improvement_pct"]) else 0,
+        row["machine"], row["model"], row["precision"], row["in_token"], row["out_token"],
+        row["exec_mode"], row["unit"] or "", row["first_bad_run_id"],
+    ))
+    return result, warnings
+
+
 def daily_digest(db_path: Path, *, ov_build: str, purpose: str,
                  triggered_by: str, expected_machines: Sequence[str],
                  max_functional_issues: int = 20,
@@ -1416,7 +1695,7 @@ def daily_digest(db_path: Path, *, ov_build: str, purpose: str,
                             {sha_clause}
               AND NOT r.is_partial
               AND NOT r.excluded
-            ORDER BY machine, ts DESC, ingested_at DESC
+            ORDER BY machine, ts DESC, ingested_at DESC, run_id DESC
                 """, params).fetchdf()
 
         eligible_rows = [
@@ -1539,6 +1818,21 @@ def daily_digest(db_path: Path, *, ov_build: str, purpose: str,
                     JOIN runs r USING (run_id)
                     WHERE ar.run_id IN ({run_placeholders})
                 """, run_ids).fetchdf().to_dict(orient="records")
+        cutoffs = list(selected_rows)
+        if selected_rows:
+            latest_ts = max(row["ts"] for row in selected_rows)
+            cutoffs.extend(
+                {"machine": machine, "ts": latest_ts, "run_id": ""}
+                for machine in machines if machine not in selected_by_machine
+            )
+        if "analysis_results" in _tables_for_db(db_path):
+            regression_events, tracking_warnings = _regression_lifecycle(
+                con, cutoffs, purpose=purpose, triggered_by=triggered_by,
+                html_report_base_url=html_report_base_url,
+            )
+        else:
+            regression_events = []
+            tracking_warnings = ["Regression follow-up unavailable: no stored analysis totals."]
 
     selected_by_machine = {str(row["machine"]): row for row in selected_rows}
     verdict_counts: dict[str, dict[str, int]] = {}
@@ -1548,13 +1842,24 @@ def daily_digest(db_path: Path, *, ov_build: str, purpose: str,
         counts["compared"] = int(row.get("compared_count") or 0)
         verdict_counts[str(row["machine"])] = counts
 
+    unresolved_by_machine = Counter(
+        event["machine"] for event in regression_events
+        if event["status"] not in _CLOSED_EVENT_STATES
+    )
+    confirmed_by_machine = Counter(
+        event["machine"] for event in regression_events if event["confirmed"]
+    )
     machine_rows = []
     duplicate_machines = []
     versions = set()
     for machine in machines:
         row = selected_by_machine.get(machine)
         if row is None:
-            machine_rows.append({"machine": machine, "status": "missing"})
+            machine_rows.append({
+                "machine": machine, "status": "missing",
+                "unresolved_regressions": unresolved_by_machine[machine],
+                "confirmed_regressions": confirmed_by_machine[machine],
+            })
             continue
         failed = int(row.get("failed_tests") or 0)
         errors = int(row.get("error_tests") or 0)
@@ -1564,6 +1869,8 @@ def daily_digest(db_path: Path, *, ov_build: str, purpose: str,
         row["performance_status"] = (
             "available" if machine in verdict_counts else "unavailable"
         )
+        row["unresolved_regressions"] = unresolved_by_machine[machine]
+        row["confirmed_regressions"] = confirmed_by_machine[machine]
         row["validations"] = [
             {"code": v["code"], "severity": v["severity"], "detail": v["detail"]}
             for v in validation_rows if str(v["machine"]) == machine
@@ -1586,14 +1893,19 @@ def daily_digest(db_path: Path, *, ov_build: str, purpose: str,
     regressed_machines = {str(r["machine"]) for r in regressions}
     if missing:
         status = "incomplete"
-    elif failed:
+    elif failed or confirmed_by_machine:
         status = "red"
-    elif regressed_machines:
+    elif regressed_machines or unresolved_by_machine or tracking_warnings:
         status = "yellow"
     else:
         status = "green"
 
-    warnings = []
+    warnings = list(tracking_warnings)
+    if len(regression_events) > _MAX_REGRESSION_EVENT_DETAILS:
+        warnings.append(
+            f"Showing {_MAX_REGRESSION_EVENT_DETAILS} of {len(regression_events)} "
+            "regression follow-up events. Machine counts and status include all events."
+        )
     if len(versions) > 1:
         warnings.append("Machines used different OpenVINO versions.")
     if duplicate_machines:
@@ -1616,6 +1928,12 @@ def daily_digest(db_path: Path, *, ov_build: str, purpose: str,
     ]
     if unavailable:
         warnings.append("Performance comparison unavailable for: " + ", ".join(unavailable))
+    unknown_events = sum(event["status"] == "unknown" for event in regression_events)
+    if unknown_events:
+        warnings.append(
+            f"{unknown_events} unresolved regressions lack a valid reference or "
+            "matching latest measurement/model cache; recovery is unknown."
+        )
     # Invariant violations last but never omitted: the whole point is that a
     # number which does not add up should not be able to look plausible.
     for violation in validation_rows:
@@ -1639,10 +1957,13 @@ def daily_digest(db_path: Path, *, ov_build: str, purpose: str,
             "completed_machines": len(selected_rows),
             "successful_machines": sum(r.get("status") == "success" for r in machine_rows),
             "failed_machines": len(failed),
+            "confirmed_regression_machines": len(confirmed_by_machine),
         },
         "machines": machine_rows,
         "validations": validation_rows,
         "functional_issues": issue_rows,
+        "regression_events": regression_events[:_MAX_REGRESSION_EVENT_DETAILS],
+        "regression_events_total": len(regression_events),
         "top_regressions": (
             regressions if top_regressions is None or top_regressions < 0
             else regressions[:max(0, int(top_regressions))]

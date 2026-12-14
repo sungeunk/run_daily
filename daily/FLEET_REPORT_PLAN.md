@@ -202,6 +202,8 @@ daily_results_daily_digest(
 
 메일의 목적은 전체 상태를 빠르게 판단하는 것이다. 상세 로그와 모든 성능 row를 메일에 넣지 않는다.
 
+Write all report text, including warnings added during regeneration, in English.
+
 ### 7.1 상단 요약
 
 - 전체 상태: `GREEN`, `YELLOW`, `RED`, `INCOMPLETE`
@@ -261,6 +263,63 @@ failure message는 길이를 제한하고 HTML escape한다. 전체 stack trace�
 3. Jenkins console log
 
 메일에는 주로 viewer 링크 하나만 노출하고, 상세 화면에서 report와 Jenkins 링크를 제공한다.
+
+### 7.5 미해결 성능 회귀 추적
+
+최신 run의 `regressed_count`는 직전 reference와의 새 회귀 개수이다.
+이미 느려진 build와 비교해서 `0`이 나와도 기존 회귀가 해결된 것은 아니다.
+
+- 기존 daily 비교와 별도로 `regression_events`를 MCP digest에 포함한다.
+  최초 저장된 `regressed` 판정의 reference 값, reference build, 최초 bad
+  build와 시각을 고정하고 이후 동일 series의 실제 측정값과 비교한다.
+- Series는 machine, model, precision, input/output token, exec mode, unit을
+  모두 일치시킨다. Infer-only series는 진단용이며 회귀를 만들지 않는다.
+  모델 캐시별로 회귀를 별도 추적한다. 캐시 전환으로 기존 회귀가 `unknown`이
+  되어도 새 캐시에서 저장된 회귀는 독립적으로 추적한다.
+- `new`, `ongoing`, `recovery_pending`, `recovered`, `unknown`을 표시한다.
+  같은 조건의 연속 두 eligible run이 원래 percentage threshold 이내로
+  돌아와야 회복을 확정한다. 요약 파일 수집 시 분석 설정의 threshold를
+  보존하고, 이전에 수집된 기록 등 저장된 값이 없으면 5%를 사용한다.
+  경계값 5% 악화는 여전히 회귀이다.
+- 측정 누락, 잘못된 값, model cache 변경은 `unknown`으로 유지하고 회복
+  연속 횟수를 초기화한다. 누락 머신의 열린 회귀도 `unknown`으로 표시한다.
+  Partial/excluded run 및 다른 purpose/trigger의 run은 횟수에 포함하지 않는다.
+- `ongoing`/`recovery_pending` 항목의 연속 3개 비교 가능 샘플의 median 악화율이 해당
+  series의 평소 변동 범위 이내이면 `fluctuation`으로 분류한다. 범위는 최초
+  회귀 이전 같은 모델 캐시의 최대 20개 샘플의 고정 reference 대비 악화율에서 구한
+  90th percentile과 median + 3 robust sigma 중 큰 값이다. 이전 샘플이 7개
+  미만이거나 회귀 후 샘플이 3개 미만이면 분류하지 않는다. `fluctuation`은
+  `Unresolved` 및 상태 색상에서 제외하고 별도 목록에만 표시하며, 수준이 다시
+  범위를 넘으면 자동으로 다시 열린다.
+- 같은 평가에서 `ongoing` 항목의 최근 3개 샘플 median 악화율이 평소 변동
+  범위를 넘으면 `confirmed`(확정 회귀)로 표시한다. OV 회귀인지 머신 문제인지는
+  구분하지 않는다. 이전 이력이나 회귀 후 샘플이 부족하면 확정하지 않는다.
+  `recovery_pending`이나 첫 회귀(`new`)도 확정하지 않는다.
+- 머신 요약에 최신 `Regression`과 별도로 `Unresolved` 개수를 표시한다.
+  미해결 또는 회복 확인 중인 회귀가 있으면 전체 상태는 최소 `YELLOW`이다.
+  테스트가 통과한 머신도 최신 회귀나 미해결 회귀가 있으면 머신 상태를
+  `YELLOW`로 표시한다. 확정 회귀가 있으면 머신 상태와 전체 상태를 `RED`로
+  표시한다.
+  누락(`INCOMPLETE`)의 우선순위는 유지한다.
+- 회복된 항목은 회복 확정 run의 리포트에 표시하고 이후에는 제거한다.
+  회복이 확정된 run에 새 회귀 판정이 저장되어 있으면 기존 회복과 별도로
+  이를 추적한다. 그 이후의 새 저장 판정도 새 회귀로 연다.
+- DB를 수정하거나 별도 상태 파일을 만들지 않고, 보존된 eligible history를
+  선택 run까지만 재생한다. 날짜 window가 이동해도 열린 회귀를 잃지 않으며
+  재실행 결과가 동일하다. 원본 history 삭제 시 추적 정보도 사라진다.
+- Digest의 `regression_events`에는 확정 회귀와 미해결 회귀를 우선하여 최대
+  50건을 포함한다. `regression_events_total`과 머신별 집계·상태 색상은
+  전체 이력을 반영한다. 상세 목록이 잘리면 리포트에 경고를 표시한다.
+- Reference 값은 저장된 분석값이며 history 기반 값일 수도 있다.
+  Reference build는 메타데이터로서 원인 commit을 증명하지 않는다.
+  저장된 상세 회귀만 추적하므로 과거 summary의 top-N 누락 항목까지
+  복원했다고 주장하지 않는다. 저장된 총 회귀 수보다 상세 수가 적으면
+  coverage 경고와 `YELLOW`를 유지한다. 공식 median/MAD day-window 신호는 별개이다.
+
+예를 들어 MTL-01의 `2027.0.0-24235-68beeef5156`에서 발생한 회귀는
+`2027.0.0-24227-f32f9967126`의 원래 reference에 비해 계속 느리면
+WW50.3에서도 `ongoing`으로 표시한다. 최신 daily 비교의 새 회귀 개수가
+0이라는 이유로 정상으로 바뀌지 않는다.
 
 ## 8. 통합 리포트 생성기와 최소 인자
 

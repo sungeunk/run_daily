@@ -278,7 +278,7 @@ def _rendered_digest(digest: dict[str, Any], html_report_base_url: str) -> dict[
     machine_fields = (
         "machine", "run_id", "status", "ts", "duration_sec", "ov_version",
         "series_total", "series_skipped", "series_success", "series_failed",
-        "html_report_url",
+        "html_report_url", "unresolved_regressions", "confirmed_regressions",
     )
     issue_fields = (
         "machine", "model", "precision", "outcome",
@@ -344,6 +344,19 @@ def _rendered_digest(digest: dict[str, Any], html_report_base_url: str) -> dict[
             }
             for regression in rendered_regressions
             if isinstance(regression, dict)
+        ],
+        "regression_events": [
+            {
+                **{field: event.get(field) for field in (
+                    *regression_fields, "status", "baseline_ov_version",
+                    "first_bad_ov_version", "first_bad_ts", "age_days",
+                    "reference_source", "fluctuation_band_pct",
+                    "fluctuation_level_pct", "confirmed",
+                )},
+                "html_report_url": _effective_report_url(event, html_report_base_url),
+            }
+            for event in digest.get("regression_events", [])
+            if isinstance(event, dict)
         ],
         "warnings": digest.get("warnings"),
     }

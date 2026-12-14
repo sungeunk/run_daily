@@ -144,6 +144,17 @@ def _machine_rows(machines: Sequence[Mapping[str, Any]], viewer_base_url: str,
             int(performance.get("regressed", 0))
             if isinstance(performance, Mapping) else 0
         )
+        try:
+            unresolved = int(row.get("unresolved_regressions") or 0)
+            confirmed = int(row.get("confirmed_regressions") or 0)
+        except (TypeError, ValueError):
+            unresolved = confirmed = 0
+        # A passing run still needs attention while any regression is open;
+        # one that persisted beyond the series' normal fluctuation is red.
+        if status == "success" and confirmed:
+            status = "red"
+        elif status == "success" and (regression_count or unresolved):
+            status = "yellow"
         rows.append(
             "<tr>"
             f'{_td(_text(row.get("machine")))}'
@@ -153,6 +164,7 @@ def _machine_rows(machines: Sequence[Mapping[str, Any]], viewer_base_url: str,
             f'{_td(_text(row.get("ov_version") or "-"))}'
             f'{_td(_text(series), numeric=True)}'
             f'{_td(regression_count, numeric=True)}'
+            f'{_td(_text(row.get("unresolved_regressions", "-")), numeric=True)}'
             f'{_td(_artifact_links(viewer_base_url, row, html_report_base_url))}'
             "</tr>"
         )
@@ -192,7 +204,7 @@ def _issue_rows(issues: Sequence[Mapping[str, Any]], viewer_base_url: str,
 
 
 def _regression_rows(rows: Sequence[Mapping[str, Any]], viewer_base_url: str,
-                     html_report_base_url: str) -> str:
+                     html_report_base_url: str, *, lifecycle: bool = False) -> str:
     def latency_mode(value: object) -> str:
         labels = {
             "1st": "First token latency",
@@ -251,9 +263,27 @@ def _regression_rows(rows: Sequence[Mapping[str, Any]], viewer_base_url: str,
         regression_attr = f' data-sort="{regression_sort}"'
         baseline_attr = f' data-sort="{baseline_sort}"'
         current_attr = f' data-sort="{current_sort}"'
+        follow_up = ""
+        if lifecycle:
+            labels = {
+                "new": "New",
+                "ongoing": "Ongoing",
+                "recovery_pending": "Recovery pending (1/2)",
+                "recovered": "Recovered (2/2)",
+                "fluctuation": "Within normal fluctuation",
+                "unknown": "Unknown - not cleared",
+            }
+            follow_up = (
+                f'{_td(_text("Ongoing - confirmed" if row.get("confirmed") else labels.get(str(row.get("status")), "Unknown")))}'
+                f'{_td(_text(row.get("baseline_ov_version") or "-") + "<br>" + _text(row.get("reference_source") or "stored reference"))}'
+                f'{_td(_text(row.get("first_bad_ov_version") or "-"))}'
+                f'{_td(_text(_format_timestamp(row.get("first_bad_ts"))))}'
+                f'{_td(_text(row.get("age_days", 0)), numeric=True)}'
+            )
         rendered.append(
             "<tr>"
             f'{_td(machine_sort, attrs=machine_attr)}'
+            f'{follow_up}'
             f'{_td(model_sort, attrs=model_attr)}'
             f'{_td(precision_sort, attrs=precision_attr)}'
             f'{_td(_text(tokens), numeric=True, attrs=tokens_attr)}'
@@ -292,6 +322,12 @@ def render_fleet_html(digest: Mapping[str, Any], viewer_base_url: str,
         {**machine_by_name.get(str(row.get("machine")), {}), **row}
         for row in regressions if isinstance(row, Mapping)
     ]
+    all_events = [
+        {**machine_by_name.get(str(row.get("machine")), {}), **row}
+        for row in (digest.get("regression_events") or []) if isinstance(row, Mapping)
+    ]
+    events = [row for row in all_events if row.get("status") != "fluctuation"]
+    fluctuating = [row for row in all_events if row.get("status") == "fluctuation"]
     status = str(summary.get("status") or "unknown")
     status_description = {
         "yellow": "Performance regressions detected.",
@@ -299,6 +335,15 @@ def render_fleet_html(digest: Mapping[str, Any], viewer_base_url: str,
         "red": "One or more machines failed.",
         "incomplete": "Results are missing for some machines.",
     }.get(status.lower(), "Fleet status is unavailable.")
+    if status.lower() == "yellow" and any(
+            str(warning).startswith("Regression follow-up") for warning in warnings):
+        status_description = "Performance alerts or incomplete regression follow-up require attention."
+    if status.lower() == "red" and any(row.get("confirmed") for row in events):
+        status_description = (
+            "Persistent performance regressions beyond normal fluctuation are confirmed."
+            if not summary.get("failed_machines")
+            else "One or more machines failed; persistent performance regressions are confirmed."
+        )
     if status.lower() == "incomplete":
         expected = summary.get("expected_machines")
         completed = summary.get("completed_machines")
@@ -319,9 +364,43 @@ def render_fleet_html(digest: Mapping[str, Any], viewer_base_url: str,
         <table id="performance-regressions" style="{_TABLE_STYLE}"><thead><tr>{_th("Machine", attrs=' data-sort-type="text"')}{_th("Model", attrs=' data-sort-type="text"')}{_th("Precision", attrs=' data-sort-type="text"')}{_th("Tokens", attrs=' data-sort-type="number"')}{_th("Mode", attrs=' data-sort-type="text"')}{_th("Regression", attrs=' data-sort-type="number"')}{_th("Baseline", attrs=' data-sort-type="number"')}{_th("Current", attrs=' data-sort-type="number"')}{_th("Report")}</tr></thead>
         <tbody>{_regression_rows(regressions, viewer_base_url, html_report_base_url)}</tbody></table>
         """
+    follow_up_section = ""
+    if events:
+        follow_up_section = f"""
+        <h2>Unresolved Performance Regressions / Recovery</h2>
+        <p>Stored alerts remain open against their original reference, even when the
+        latest daily comparison is stable. Recovery requires two consecutive
+        eligible runs within the original percentage threshold (default 5%).
+        Missing measurements or changed model caches never clear an alert.
+        Reference values come from the stored analysis (including history-based
+        references); the reference build is metadata, not a proven guilty commit.
+        This is follow-up tracking,
+        not the official day-window trend signal.</p>
+        <table style="{_TABLE_STYLE}"><thead><tr>{_th("Machine")}{_th("State")}{_th("Reference build")}{_th("First bad build")}{_th("First observed")}{_th("Age (days)")}{_th("Model")}{_th("Precision")}{_th("Tokens")}{_th("Mode")}{_th("Regression vs reference")}{_th("Frozen reference")}{_th("Current")}{_th("Report")}</tr></thead>
+        <tbody>{_regression_rows(events, viewer_base_url, html_report_base_url, lifecycle=True)}</tbody></table>
+        """
+    if fluctuating:
+        def excluded(row: Mapping[str, Any]) -> str:
+            try:
+                detail = (f'{float(row["fluctuation_level_pct"]) * 100:.1f}% '
+                          f'&le; normal {float(row["fluctuation_band_pct"]) * 100:.1f}%')
+            except (KeyError, TypeError, ValueError):
+                detail = "within normal fluctuation"
+            return (f'<li>{_text(row.get("machine"))} {_text(row.get("model"))} '
+                    f'{_text(row.get("exec_mode"))} in {_text(row.get("in_token"))}: '
+                    f'{detail}</li>')
+        follow_up_section += f"""
+        <h3 style="font-size:14px;margin:16px 0 6px">Excluded as normal fluctuation ({len(fluctuating)})</h3>
+        <p style="font-size:13px;color:#4b5563">The median of three consecutive
+        comparable samples is within this series' pre-alert fluctuation band
+        (90th percentile or median + 3 robust sigma of up to 20 earlier runs
+        using the same model cache).
+        These alerts reopen automatically if the level rises above that band.</p>
+        <ul style="font-size:13px">{"".join(excluded(row) for row in fluctuating)}</ul>
+        """
 
     return f"""<!doctype html>
-<html><head><meta charset="utf-8"><style>
+<html lang="en"><head><meta charset="utf-8"><style>
 body{{font-family:Segoe UI,Arial,sans-serif;color:#202124;margin:24px;line-height:1.4}}
 h1{{font-size:22px;margin:0 0 8px}}h2{{font-size:17px;margin:24px 0 8px}}
 table{{border-collapse:collapse;width:100%;font-size:13px}}
@@ -338,10 +417,11 @@ Completed: <strong>{_text(summary.get("completed_machines"))}/{_text(summary.get
 Failed machines: <strong>{_text(summary.get("failed_machines"))}</strong> · 
 Purpose: {_text(selection.get("purpose"))}</div>
 <h2>Machine Summary</h2>
-<table style="{_TABLE_STYLE}"><thead><tr>{_th("Machine")}{_th("Status")}{_th("Execution time")}{_th("Duration")}{_th("OpenVINO")}{_th("Series")}{_th("Regression")}{_th("Artifacts")}</tr></thead>
+<table style="{_TABLE_STYLE}"><thead><tr>{_th("Machine")}{_th("Status")}{_th("Execution time")}{_th("Duration")}{_th("OpenVINO")}{_th("Series")}{_th("Regression")}{_th("Unresolved")}{_th("Artifacts")}</tr></thead>
 <tbody>{_machine_rows(machines, viewer_base_url, html_report_base_url)}</tbody></table>
 {issue_section}
 {regression_section}
+{follow_up_section}
 {f'<h2>Warnings</h2><ul>{warning_html}</ul>' if warning_html else ''}
 <script>
 function sortFleetTable(header) {{
