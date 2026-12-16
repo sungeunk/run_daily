@@ -50,6 +50,8 @@ class BenchmarkCase:
     apply_chat_template: bool = True
     prompt_type: str = PROMPT_TYPE_32_1K
     task: str | None = None
+    # GenAI rejects chunked prefill for VLMs with bidirectional image attention.
+    disable_dynamic_split_fuse: bool = False
 
     @property
     def test_id(self) -> str:
@@ -58,8 +60,10 @@ class BenchmarkCase:
 
 CASES: list[BenchmarkCase] = [
     BenchmarkCase('gemma-2-9b-it',          OV_FP16_4BIT_DEFAULT),
-    BenchmarkCase('gemma-3-4b-it',          OV_FP16_4BIT_DEFAULT, task='visual_text_gen'),
-    BenchmarkCase('gemma-4-26b-a4b-it',     OV_FP16_4BIT_DEFAULT),
+    BenchmarkCase('gemma-3-4b-it',          OV_FP16_4BIT_DEFAULT, task='visual_text_gen',
+                  disable_dynamic_split_fuse=True),
+    BenchmarkCase('gemma-4-26b-a4b-it',     OV_FP16_4BIT_DEFAULT,
+                  disable_dynamic_split_fuse=True),
     BenchmarkCase('gemma-4-e2b-it',         OV_FP16_4BIT_DEFAULT),
     BenchmarkCase('gpt-oss-20b',            OV_FP16_4BIT_DEFAULT),
     BenchmarkCase('llama-2-7b-chat-hf',     OV_FP16_4BIT_DEFAULT),
@@ -117,10 +121,13 @@ def _build_cmd(cfg: DailyConfig, case: BenchmarkCase, json_report_path: Path) ->
     if case.task:
         parts.append(f'-t {case.task}')
     parts.append('--disable_prompt_permutation')
-    cb_config = json.dumps({
+    cb_config_dict = {
         'enable_prefix_caching': False,
         'max_num_batched_tokens': 99999999,
-    })
+    }
+    if case.disable_dynamic_split_fuse:
+        cb_config_dict['dynamic_split_fuse'] = False
+    cb_config = json.dumps(cb_config_dict)
     parts.append(f'--cb_config {subprocess.list2cmdline([cb_config])}')
     wa_config = json.dumps(_load_config(cfg))
     parts.append(f'--load_config {subprocess.list2cmdline([wa_config])}')
@@ -143,6 +150,21 @@ def test_build_cmd_embeds_prefix_caching_config(daily_config: DailyConfig) -> No
     assert f'--load_config {subprocess.list2cmdline([wa_config])}' in command
     assert daily_config.wa_config_path.name not in command
     assert '--disable_prompt_permutation' in command
+    assert 'dynamic_split_fuse' not in command
+
+
+@pytest.mark.parametrize('model', ['gemma-3-4b-it', 'gemma-4-26b-a4b-it'])
+def test_build_cmd_disables_dynamic_split_fuse_for_bidirectional_vlm(
+        daily_config: DailyConfig, model: str) -> None:
+    case = next(c for c in CASES if c.model == model)
+    command = _build_cmd(daily_config, case, Path('report.json'))
+    cb_config = json.dumps({
+        'enable_prefix_caching': False,
+        'max_num_batched_tokens': 99999999,
+        'dynamic_split_fuse': False,
+    })
+
+    assert f'--cb_config {subprocess.list2cmdline([cb_config])}' in command
 
 
 @pytest.mark.parametrize('inference_precision, hint',
