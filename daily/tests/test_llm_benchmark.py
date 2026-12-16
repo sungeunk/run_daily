@@ -16,6 +16,7 @@ List without running::
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
 from pathlib import Path
 import json
@@ -78,6 +79,21 @@ CASES: list[BenchmarkCase] = [
 ]
 
 
+def _series_precision(cfg: DailyConfig, case: BenchmarkCase) -> str:
+    # Runtime precision is part of the series identity: a bf16/fp32 run must
+    # never be compared against the fp16 baseline of the same IR.
+    if cfg.inference_precision_hint is None:
+        return case.precision
+    return f'{case.precision}-{cfg.inference_precision}'
+
+
+def _load_config(cfg: DailyConfig) -> dict:
+    load_config = json.loads(cfg.wa_config_path.read_text(encoding='utf-8'))
+    if cfg.inference_precision_hint is not None:
+        load_config['INFERENCE_PRECISION_HINT'] = cfg.inference_precision_hint
+    return load_config
+
+
 def _prompt_path(cfg: DailyConfig, case: BenchmarkCase) -> str:
     return convert_path(f'{cfg.prompts_dir}/{case.prompt_type}/{case.model}.jsonl')
 
@@ -106,7 +122,7 @@ def _build_cmd(cfg: DailyConfig, case: BenchmarkCase, json_report_path: Path) ->
         'max_num_batched_tokens': 99999999,
     })
     parts.append(f'--cb_config {subprocess.list2cmdline([cb_config])}')
-    wa_config = json.dumps(json.loads(cfg.wa_config_path.read_text(encoding='utf-8')))
+    wa_config = json.dumps(_load_config(cfg))
     parts.append(f'--load_config {subprocess.list2cmdline([wa_config])}')
     parts.append(f'-pf {prompt_path}')
     parts.append(f'-rj {convert_path(str(json_report_path))}')
@@ -115,6 +131,7 @@ def _build_cmd(cfg: DailyConfig, case: BenchmarkCase, json_report_path: Path) ->
 
 
 def test_build_cmd_embeds_prefix_caching_config(daily_config: DailyConfig) -> None:
+    daily_config = dataclasses.replace(daily_config, inference_precision='fp16')
     command = _build_cmd(daily_config, CASES[0], Path('report.json'))
     cb_config = json.dumps({
         'enable_prefix_caching': False,
@@ -126,6 +143,20 @@ def test_build_cmd_embeds_prefix_caching_config(daily_config: DailyConfig) -> No
     assert f'--load_config {subprocess.list2cmdline([wa_config])}' in command
     assert daily_config.wa_config_path.name not in command
     assert '--disable_prompt_permutation' in command
+
+
+@pytest.mark.parametrize('inference_precision, hint',
+                         [('fp16', None), ('fp32', 'f32'), ('bf16', 'bf16')])
+def test_inference_precision_selects_hint_and_series(
+        daily_config: DailyConfig, inference_precision: str, hint: str | None) -> None:
+    cfg = dataclasses.replace(daily_config, inference_precision=inference_precision)
+    load_config = _load_config(cfg)
+
+    assert load_config.get('INFERENCE_PRECISION_HINT') == hint
+    assert _series_precision(cfg, CASES[0]) == (
+        CASES[0].precision if hint is None else f'{CASES[0].precision}-{inference_precision}')
+    assert f'--load_config {subprocess.list2cmdline([json.dumps(load_config)])}' in \
+        _build_cmd(cfg, CASES[0], Path('report.json'))
 
 
 def _machine_phases(data: list, machine: dict | None,
@@ -164,12 +195,13 @@ def _machine_phases(data: list, machine: dict | None,
 @pytest.mark.parametrize('case', CASES, ids=lambda c: c.test_id)
 def test_llm_benchmark(case: BenchmarkCase, daily_config: DailyConfig,
                        run_subprocess, record_metrics, raw_log):
+    precision = _series_precision(daily_config, case)
     # Recorded before any skip so the report can still tell what was skipped
     # and how many series it would have contributed.
     record_metrics({
         'test_type': 'llm_benchmark',
         'model': case.model,
-        'precision': case.precision,
+        'precision': precision,
         'expected_series': expected_series_for_llm(
             _prompt_path(daily_config, case)),
         'data': [],
@@ -194,7 +226,9 @@ def test_llm_benchmark(case: BenchmarkCase, daily_config: DailyConfig,
     output_fingerprint = generation_fingerprint(
         _prompt_path(daily_config, case), str(daily_config.llm_bench_script),
         {"out_tokens": daily_config.out_token_length, "iterations": daily_config.benchmark_iter_num,
-         "chat_template": case.apply_chat_template, "task": case.task, "prompt_permutation": False},
+         "chat_template": case.apply_chat_template, "task": case.task, "prompt_permutation": False,
+         **({"inference_precision": daily_config.inference_precision}
+            if daily_config.inference_precision_hint else {})},
         str(daily_config.wa_config_path),
     )
     # Attach metadata even on failure so the report builder can still render
@@ -202,7 +236,7 @@ def test_llm_benchmark(case: BenchmarkCase, daily_config: DailyConfig,
     record_metrics({
         'test_type': 'llm_benchmark',
         'model': case.model,
-        'precision': case.precision,
+        'precision': precision,
         'cmd': cmd,
         'data': [],
     })
@@ -214,7 +248,7 @@ def test_llm_benchmark(case: BenchmarkCase, daily_config: DailyConfig,
     record_metrics({
         'test_type': 'llm_benchmark',
         'model': case.model,
-        'precision': case.precision,
+        'precision': precision,
         'cmd': cmd,
         'returncode': result.returncode,
         'duration_sec': result.duration_sec,
@@ -240,7 +274,7 @@ def test_llm_benchmark(case: BenchmarkCase, daily_config: DailyConfig,
     record_metrics({
         'test_type': 'llm_benchmark',
         'model': case.model,
-        'precision': case.precision,
+        'precision': precision,
         'cmd': cmd,
         'returncode': result.returncode,
         'duration_sec': result.duration_sec,

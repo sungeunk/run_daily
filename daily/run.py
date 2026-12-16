@@ -510,6 +510,7 @@ def _triggered_by() -> str:
 
 def _parse_args() -> tuple[argparse.Namespace, list[str]]:
     from analysis.types import AnalysisConfig
+    from common.config import DEFAULT_INFERENCE_PRECISION, INFERENCE_PRECISIONS
 
     release_defaults = AnalysisConfig()
     p = argparse.ArgumentParser(
@@ -518,6 +519,11 @@ def _parse_args() -> tuple[argparse.Namespace, list[str]]:
     )
     p.add_argument('--device', default=_default_device(),
                    help='Target OpenVINO device (override: $DAILY_DEVICE)')
+    p.add_argument('--inference-precision',
+                   default=os.environ.get('DAILY_INFERENCE_PRECISION', DEFAULT_INFERENCE_PRECISION),
+                   choices=INFERENCE_PRECISIONS,
+                   help='LLM benchmark runtime precision (INFERENCE_PRECISION_HINT; '
+                        'override: $DAILY_INFERENCE_PRECISION)')
     p.add_argument('--model-dir', default=_default_model_dir(),
                    help='Root directory for models')
     p.add_argument('--model-date', default='WW24_llm-optimum_2026.3.0-22130')
@@ -765,6 +771,7 @@ def main() -> int:
             sys.executable, '-m', 'pytest', tests_target,
             '-v',
             f'--device={args.device}',
+            f'--inference-precision={args.inference_precision}',
             f'--model-dir={args.model_dir}',
             f'--model-date={args.model_date}',
             f'--cache-dir={args.cache_dir}',

@@ -29,7 +29,8 @@ import pytest
 
 from common.cache import clear_caches
 from common.cmd_runner import CmdResult, run_cmd
-from common.config import DailyConfig, build_config, ensure_utf8_env
+from common.config import (DEFAULT_INFERENCE_PRECISION, INFERENCE_PRECISIONS, DailyConfig,
+                           build_config, ensure_utf8_env)
 from common.machine_monitor import MachineMonitor
 from common.profiling import HWResourceTracker, ResourceStats, sizeof_fmt
 
@@ -87,10 +88,19 @@ def _default_device() -> str:
     return os.environ.get('DAILY_DEVICE', 'GPU')
 
 
+def _default_inference_precision() -> str:
+    import os
+    return os.environ.get('DAILY_INFERENCE_PRECISION', DEFAULT_INFERENCE_PRECISION)
+
+
 def pytest_addoption(parser: pytest.Parser) -> None:
     group = parser.getgroup('daily')
     group.addoption('--device', default=_default_device(),
                     help='Target OpenVINO device (override: $DAILY_DEVICE)')
+    group.addoption('--inference-precision', default=_default_inference_precision(),
+                    choices=INFERENCE_PRECISIONS,
+                    help='LLM benchmark runtime precision (INFERENCE_PRECISION_HINT; '
+                         'override: $DAILY_INFERENCE_PRECISION)')
     group.addoption('--model-dir', default=_default_model_dir(),
                     help='Root directory for models')
     group.addoption('--model-date', default='WW24_llm-optimum_2026.3.0-22130',
@@ -135,6 +145,7 @@ def daily_config(request: pytest.FixtureRequest) -> DailyConfig:
         timeout_sec=opt('--daily-timeout'),
         tee_raw_log=opt('--tee-raw-log'),
         now=opt('--run-stamp'),
+        inference_precision=opt('--inference-precision'),
     )
     return cfg
 

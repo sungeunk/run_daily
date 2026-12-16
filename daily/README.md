@@ -40,6 +40,17 @@ echo 'export DAILY_DEVICE=GPU.1' >> ~/.bashrc
 `run.py` 와 `pytest` 가 자동으로 읽어갑니다. 특정 실행에서만 덮어쓰려면
 `--device ...` 를 CLI 로 전달.
 
+LLM benchmark 의 runtime precision(`INFERENCE_PRECISION_HINT`)은 기본 `fp16`
+이며 `--inference-precision {fp16,fp32,bf16}` (또는 `$DAILY_INFERENCE_PRECISION`)
+로 바꿀 수 있습니다. `fp16` 은 GPU 기본값이라 hint 를 추가하지 않고 기존 series
+(`OV_FP16-4BIT_DEFAULT`)를 그대로 씁니다. `fp32`/`bf16` 은 `--load_config` 에
+hint 를 넣고, precision 라벨이 `OV_FP16-4BIT_DEFAULT-bf16` 처럼 분리되어 fp16
+baseline 과 비교되지 않습니다.
+
+```bash
+python daily/run.py --inference-precision bf16 -k qwen3-8b
+```
+
 ## 실행
 
 ```bash

@@ -33,6 +33,13 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 OUT_TOKEN_LENGTH = 256
 BENCHMARK_ITER_NUM = 3
 
+# Runtime (INFERENCE_PRECISION_HINT) precision of the LLM benchmarks. fp16 is
+# the GPU plugin default, so it adds no hint and keeps the historical command
+# and series labels; the others add the hint and get their own series.
+DEFAULT_INFERENCE_PRECISION = 'fp16'
+INFERENCE_PRECISION_HINTS = {'fp16': None, 'fp32': 'f32', 'bf16': 'bf16'}
+INFERENCE_PRECISIONS = tuple(INFERENCE_PRECISION_HINTS)
+
 
 @dataclass(frozen=True)
 class DailyConfig:
@@ -50,6 +57,11 @@ class DailyConfig:
     now: str                  # YYYYMMDD_HHMM timestamp
     raw_log_path: Path
     json_report_path: Path
+    inference_precision: str = DEFAULT_INFERENCE_PRECISION
+
+    @property
+    def inference_precision_hint(self) -> str | None:
+        return INFERENCE_PRECISION_HINTS[self.inference_precision]
 
     @property
     def bin_dir(self) -> Path:
@@ -81,7 +93,11 @@ def build_config(
     timeout_sec: int = 1800,
     tee_raw_log: bool = False,
     now: str | None = None,
+    inference_precision: str = DEFAULT_INFERENCE_PRECISION,
 ) -> DailyConfig:
+    if inference_precision not in INFERENCE_PRECISION_HINTS:
+        raise ValueError(f'inference_precision must be one of {INFERENCE_PRECISIONS}, '
+                         f'got {inference_precision!r}')
     # run.py passes its own stamp so every artefact of one run shares it;
     # generating it here would drift by a minute across the process boundary.
     now = now or dt.datetime.now().strftime('%Y%m%d_%H%M')
@@ -112,6 +128,7 @@ def build_config(
         now=now,
         raw_log_path=output_dir / f'{stem}.raw',
         json_report_path=output_dir / f'{stem}.pytest.json',
+        inference_precision=inference_precision,
     )
 
 
