@@ -1,0 +1,26 @@
+{
+  "cases": [
+    {
+      "run_id": "fded16bdb37f87ea6cbb",
+      "why": "2026-12-17 gemma functional failure on two models, GenAI changed in the same nightly",
+      "expect_kinds": ["functional"],
+      "expect_env_changes": ["genai_version"]
+    },
+    {
+      "run_id": "e65dfd801da35aea0636",
+      "why": "2026-11-18 single-model gemma functional failure",
+      "expect_kinds": ["functional"]
+    },
+    {
+      "run_id": "d7cadfd2d03b14305ca6",
+      "why": "2026-12-20 stored perf regression verdict, no functional failure",
+      "expect_kinds": ["performance"],
+      "forbid_kinds": ["functional"]
+    },
+    {
+      "run_id": "f524a3e358e347919ffc",
+      "why": "2026-12-21 green run: no functional or accuracy finding",
+      "forbid_kinds": ["functional", "accuracy"]
+    }
+  ]
+}
