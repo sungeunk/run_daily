@@ -1946,7 +1946,7 @@ def download_openvino_packages(url: str, out_path: Path) -> tuple[list[Path], Pa
     text = get_text_from_web(url)
     ov_ver, commit_id = _parse_ov_version_and_commit(url, text)
 
-    versioned_dir = out_path / f"{ov_ver}_{commit_id[:8]}"
+    versioned_dir = out_path / _versioned_dir_name(url, ov_ver, commit_id)
     versioned_dir.mkdir(parents=True, exist_ok=True)
 
     os_tag = "win64" if IS_WINDOWS else "Linux"
@@ -1977,7 +1977,43 @@ def resolve_versioned_dir(url: str, out_path: Path) -> Path | None:
     except ValueError:
         return None
 
-    return out_path / f"{ov_ver}_{commit_id[:8]}"
+    return out_path / _versioned_dir_name(url, ov_ver, commit_id)
+
+
+def _cpack_flavor(url: str) -> tuple[bool, str]:
+    """Return ``(is_static, build_type)`` from the ``private_<platform>_[static_]<type>/cpack`` URL segment."""
+    m = re.search(r"/private_([^/]+)/cpack", url)
+    tokens = m.group(1).split("_") if m else []
+    build_type = tokens[-1] if tokens and tokens[-1] in ("release", "debug", "relwithdebinfo") else "release"
+    return "static" in tokens, build_type
+
+
+def _versioned_dir_name(url: str, ov_ver: str, commit_id: str) -> str:
+    """Return the install dir name; non-default flavors get a suffix so they never share a dir."""
+    is_static, build_type = _cpack_flavor(url)
+    suffix = ("_static" if is_static else "") + ("" if build_type == "release" else f"_{build_type}")
+    return f"{ov_ver}_{commit_id[:8]}{suffix}"
+
+
+def prebuilt_matches_flavor(versioned_dir: Path, url: str) -> bool:
+    """
+    Return False when *versioned_dir*'s manifest.yml records a different
+    static/build-type flavor than *url*.  Missing or unparsable manifests are
+    treated as a match because the flavor cannot be determined.
+    """
+    manifest = versioned_dir / "manifest.yml"
+    try:
+        text = manifest.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return True
+    product_m = re.search(r"^\s*product_type:\s*(\S+)", text, re.MULTILINE)
+    if not product_m:
+        return True
+    build_m = re.search(r"^\s*build_type:\s*(\S+)", text, re.MULTILINE)
+    is_static, build_type = _cpack_flavor(url)
+    if ("static" in product_m.group(1).split("_")) != is_static:
+        return False
+    return not build_m or build_m.group(1).lower() == build_type
 
 
 def missing_device_plugins(versioned_dir: Path) -> list[str]:
@@ -2630,8 +2666,15 @@ def main() -> None:
                 processed_any = True
                 break
 
+            existing_dir = resolve_versioned_dir(cpack_url, args.output)
+            if existing_dir and existing_dir.is_dir() and not prebuilt_matches_flavor(existing_dir, cpack_url):
+                log.warning(
+                    "Existing prebuilt %s was built from a different package flavor; removing it.",
+                    existing_dir,
+                )
+                shutil.rmtree(existing_dir)
+
             if not args.force:
-                existing_dir = resolve_versioned_dir(cpack_url, args.output)
                 if existing_dir and has_existing_prebuilt(existing_dir):
                     log.info(
                         "Prebuilt already exists at %s. Skipping download.",

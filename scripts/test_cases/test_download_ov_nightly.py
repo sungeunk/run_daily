@@ -66,3 +66,40 @@ def test_latest_ignores_non_master_cache(
     expected_url = cpack_url if source == "cpack" else nightly_url
     assert urls == ([] if cached_on_master else [expected_url])
     assert have_existing is cached_on_master
+
+_PRE_COMMIT = "https://host/dldt/master/pre_commit/ec122c383d7350d5cda8ba14e48af81f148ad768"
+
+
+@pytest.mark.parametrize(
+    ("subpath", "expected"),
+    [
+        ("private_windows_vs2022_release", "2027.0.0.24466_ec122c38"),
+        ("private_windows_vs2022_static_release", "2027.0.0.24466_ec122c38_static"),
+        ("private_linux_ubuntu_24_04_release", "2027.0.0.24466_ec122c38"),
+    ],
+)
+def test_versioned_dir_name_separates_static(subpath: str, expected: str) -> None:
+    url = f"{_PRE_COMMIT}/{subpath}/cpack"
+    assert downloader._versioned_dir_name(url, "2027.0.0.24466", "ec122c383d73") == expected
+
+
+@pytest.mark.parametrize(
+    ("product_type", "subpath", "matches"),
+    [
+        ("private_windows_vs2022_static", "private_windows_vs2022_release", False),
+        ("private_windows_vs2022_static", "private_windows_vs2022_static_release", True),
+        ("private_windows_vs2022", "private_windows_vs2022_static_release", False),
+        ("private_windows_vs2022", "private_windows_vs2022_release", True),
+    ],
+)
+def test_prebuilt_matches_flavor(tmp_path: Path, product_type: str, subpath: str, matches: bool) -> None:
+    (tmp_path / "manifest.yml").write_text(
+        f"components:\n  dldt:\n    product_type: {product_type}\n    build_type: release\n",
+        encoding="utf-8",
+    )
+    assert downloader.prebuilt_matches_flavor(tmp_path, f"{_PRE_COMMIT}/{subpath}/cpack") is matches
+
+
+def test_prebuilt_without_manifest_is_reused(tmp_path: Path) -> None:
+    url = f"{_PRE_COMMIT}/private_windows_vs2022_release/cpack"
+    assert downloader.prebuilt_matches_flavor(tmp_path, url)
